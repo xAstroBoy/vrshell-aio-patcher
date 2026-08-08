@@ -168,14 +168,14 @@ static void post_teleport(uint8_t* base, float x, float y, float z, float yaw) {
     if (!app) return;
     void* queue = *(void**)(app + 16);
     if (!queue) return;
-    void* (*op_new)(size_t)            = (void*(*)(size_t))(base + 0x286F4B0);   // operator new — v206 (was v205 0x27D5120)
-    void  (*tmq)(void*,int*,void*)     = (void(*)(void*,int*,void*))(base + 0xCC9944); // TypedMessageQueue post — v206 (was 0xEA9DCC)
-    uint8_t* msg = (uint8_t*)op_new(128);
+    void* (*op_new)(size_t)            = (void*(*)(size_t))(base + 0x286F4C0);   // operator new PLT — live v206 APK
+    void  (*tmq)(void*,int*,void*)     = (void(*)(void*,int*,void*))(base + 0xCC43E8); // TypedMessageQueue post — live v206 APK
+    uint8_t* msg = (uint8_t*)op_new(120);
     if (!msg) return;
-    memset(msg, 0, 128);
+    memset(msg, 0, 120);
     *(float*)(msg+0)=x; *(float*)(msg+4)=y; *(float*)(msg+8)=z; *(float*)(msg+12)=yaw; // x,y,z + facing yaw (4th float)
-    *(int*)(msg+120)=35;                                         // message type
-    int kind=98;
+    *(int*)(msg+112)=34;                                         // v206 message type
+    int kind=104;
     tmq(queue, &kind, msg);                                      // ShellApp consumes + frees msg
 }
 

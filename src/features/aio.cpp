@@ -92,7 +92,7 @@ static const uint32_t kLocoProlog = 0xD103C3FFu;   // SUB SP,SP,#0xF0 (v206 loco
 //        LDR X24,[X8,#g_ShellApp@PAGEOFF]; CBZ X24,*; MOV X22,X0
 //    The match address points at the first LDR; ADRP is at match+8, LDR at match+12.
 //    Decode them to resolve g_ShellApp's runtime address (no fixed offset).
-static const char*    kTpSig     = "e8 16 40 f9 a8 83 1d f8 ?? ?? ?? 90 ?? ?? 40 f9 ?? ?? 00 b4 f6 03 00 aa";
+static const char*    kTpSig     = "e8 16 40 f9 a8 83 1d f8 ?? ?? ?? ?? ?? ?? 40 f9 ?? ?? 00 b4 f6 03 00 aa";
 static const int      kTpAdrpOff = 8;              // ADRP is at (match + 8)
 
 // ── FEATURE 3: TypedMessageQueue post — unique prologue (3-way disambiguated):
@@ -398,7 +398,7 @@ static void apply_farclip(uint8_t* fn, float farVal) {
 static const uint8_t kNavPrologue[16] = {0xff,0x03,0x06,0xd1,0xfd,0x7b,0x15,0xa9,0xfc,0x57,0x16,0xa9,0xf4,0x4f,0x17,0xa9};  // v206 SUB SP,#0x180; STP X29,X30,[SP,#0x150]; ... (was #0x50 frame)
 static void apply_nonav(uint8_t* base) {
     if (!base) { feat_report("no-menu", false, "libshell base unknown"); return; }
-    uint8_t* fn = base + 0x105D16C;                                   // NavigatorController (show) — v206 (was v205 0x10D2C20)
+    uint8_t* fn = base + 0x106032C;                                   // NavigatorController (show) — live v206 APK
     if (memcmp(fn, kNavPrologue, 16) != 0) {
         LOGW("no-menu: NavigatorController@%p prologue MISMATCH (build!=IDB) -> SKIP", fn);
         feat_report("no-menu", false, "NavigatorController prologue mismatch"); return; }
@@ -745,8 +745,11 @@ static bool resolve_teleport() {
     uint8_t* tp = find_sig(kTpSig);
     if (!tp) { LOGW("teleport: nativeTeleportToCoordinates sig not found"); feat_report("teleport", false, "nativeTeleportToCoordinates sig not found"); return false; }
     g_shellApp_ptr = resolve_adrp_global(tp + kTpAdrpOff);     // ADRP@tp+8, LDR@tp+12
-    uint8_t* tmq = find_sig(kTmqSig);
-    if (!tmq) { LOGW("teleport: TypedMessageQueue sig not found"); feat_report("teleport", false, "TypedMessageQueue sig not found"); return false; }
+    uint8_t* bl = tp + 0x94;
+    uint32_t insn = *(uint32_t*)bl;
+    if ((insn & 0xFC000000u) != 0x94000000u) { LOGW("teleport: queue BL mismatch"); feat_report("teleport", false, "queue BL mismatch"); return false; }
+    int64_t imm = (int64_t)(insn & 0x03FFFFFFu); if (imm & 0x02000000) imm |= ~0x03FFFFFFLL;
+    uint8_t* tmq = bl + (imm << 2);
     g_tmq_post = (tmq_post_t)tmq;
     g_op_new = (op_new_t)dlsym(RTLD_DEFAULT, "_Znwm");          // operator new(size_t)
     if (!g_op_new) { LOGW("teleport: dlsym(_Znwm) failed"); feat_report("teleport", false, "dlsym(_Znwm) failed"); return false; }
@@ -761,12 +764,12 @@ static void post_teleport(float x, float y, float z, float yaw) {
     if (!app) return;
     void* queue = *(void**)(app + 16);                          // *(g_ShellApp+16)
     if (!queue) return;
-    uint8_t* msg = (uint8_t*)g_op_new(128);
+    uint8_t* msg = (uint8_t*)g_op_new(120);
     if (!msg) return;
-    memset(msg, 0, 128);
+    memset(msg, 0, 120);
     *(float*)(msg+0)=x; *(float*)(msg+4)=y; *(float*)(msg+8)=z; *(float*)(msg+12)=yaw;
-    *(int*)(msg+120)=35;                                        // message type
-    int kind=98;
+    *(int*)(msg+112)=34;                                        // v206 message type
+    int kind=104;
     g_tmq_post(queue, &kind, msg);                              // ShellApp consumes + frees msg
 }
 // NOTE: unlocking the built-in HIDDEN MENUS (ShellConfig entitlement flags) now lives in
@@ -778,8 +781,8 @@ static void post_teleport(float x, float y, float z, float yaw) {
 // ============================================================================
 static void apply_verbose() {
     uint8_t* fn = find_sig(kLogSig);
-    if (!fn) { LOGW("verbose: Log_levelEnabled sig not found"); feat_report("verbose", false, "Log_levelEnabled sig not found"); return; }
-    uint8_t* g = resolve_adrp_global(fn + kLogAdrpOff);         // ADRP@fn+0x30, LDRB@fn+0x34
+    uint8_t* g = fn ? resolve_adrp_global(fn + kLogAdrpOff)
+                    : (uint8_t*)(g_libLo + 0x2A9D5F4);          // v206 fixed global; function was rewritten
     wr8(g, 5);                                                  // logLevel byte 3 -> 5 (unhide DEBUG)
     LOGI("VERBOSE-LOGS: logLevel global@0x%" PRIxPTR " = 5", (uintptr_t)g);
     feat_report("verbose", true, "logLevel=5 (DEBUG unhidden)");
@@ -900,7 +903,7 @@ static void* worker(void*) {
             else { capture_lib_range(); apply_crashproof(af); }
             doneCP = true; } }
         if (!doneFar)  { uint8_t* fn = find_far();  if (fn) { apply_farclip(fn, farVal);
-            if (prop_on("nonav", true)) apply_nonav(fn - 0xE408C8);   // suppress the Navigator menu auto-open (hsr.nonav=0 to allow it) — v206 base (was 0xEFA9D0)
+            if (prop_on("nonav", true)) apply_nonav(fn - 0xE43A80);   // suppress the Navigator menu auto-open (hsr.nonav=0 to allow it) — live v206 anchor
             doneFar = true; } }
         if (!doneLoco) { uint8_t* lf = find_loco(); if (lf) {
             if (*(volatile uint32_t*)lf == 0x58000050u) LOGW("loco already hooked — skipping");
