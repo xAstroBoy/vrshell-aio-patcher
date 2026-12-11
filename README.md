@@ -11,6 +11,81 @@ over `adb forward`) that the desktop editor and the MCP tools drive live.
 > `VrShell.apk` already on *your* headset (`scripts/build_and_deploy.sh` pulls it). Nothing in `.gitignore`'d
 > `work/`, `dist/`, or the `*.apk` files leaves your machine.
 
+## Delivery: Vector module (current)
+The patcher now ships as a **Vector / LSPosed-API module** (`vector/`, package `com.xastroboy.vrshellaio`,
+scope `com.oculus.vrshell`). The framework loads `Entry` into the shell's main process, which loads
+`libvrshell_aio.so` straight out of the module apk; the native side waits for `libshell.so` to be mapped and
+patches it **in memory**. The stock, platform-signed `VrShell.apk` is never repacked, re-signed or mounted, so
+there is no signature-permission problem, no boot ordering to win and no Magisk module of our own.
+
+```bash
+vector/build.sh            # ndk-build + javac/d8 + aapt2 + zipalign + sign  ->  vector/VrShellAIO.apk
+vector/build.sh install    # also: adb install, enable + scope it in Vector, restart the shell
+```
+A new build is live after `am force-stop com.oculus.vrshell` — no reboot. Turn it off with
+`/data/adb/lspd/cli modules disable com.xastroboy.vrshellaio` (root shell) and restart the shell.
+Status: `adb logcat -s AIO-Status AIO-Core QuestCtlAIO HSR-RT`, or the bridge command `stat`.
+
+The older deliveries below (apk hot-swap, `build_zygisk/` Zygisk module) still build from the same feature
+sources but are no longer the recommended path. Disable the `vrshell_zygisk` Magisk module when using the
+Vector module — both would otherwise run in the same process until the next reboot.
+
+### Install
+1. Root (Magisk) and the [Vector](https://github.com/JingMatrix/Vector) framework on the headset.
+2. Install `VrShellAIO.apk` from [Releases](../../releases), enable it in Vector for `com.oculus.vrshell` and
+   `com.oculus.systemux`, then restart Quest Home (`am force-stop com.oculus.vrshell`) — or run
+   `vector/build.sh install`, which does all of that.
+
+### Control panel (no adb)
+The module apk has a launcher entry, **VrShell AIO**, with three pages:
+- **Movement** — jump strength, unlimited air jumps / exact count, hold-to-fly and its lift, no-gravity,
+  walkable slope limit;
+- **World** — far clip distance, world animation speed (freeze / slow / resume);
+- **Status** — which hooks armed on this libshell build.
+
+Every number is a plain numeric box with no imposed range. Changes apply immediately and are kept across
+restarts. It uses no socket and no permission: settings are saved in the module's SharedPreferences (read inside
+the shell through `XSharedPreferences`), commands travel as broadcasts to the module's code inside VrShell
+(`Entry.CmdReceiver` → `nativeCmd`). The `127.0.0.1:27042` bridge stays for the desktop editor / MCP tools and
+speaks the same commands, including `get` and `set <name> <value>`.
+
+### SystemUX / dock fixes
+The module is also scoped to `com.oculus.systemux` (SystemUX 210.0.0.115.904; class names are build-specific and
+the fixes switch themselves off on any other build):
+- **Menu that never shows again** — a SystemUX process that survives a shell restart keeps dead surfaces; it ends
+  itself when a new shell process announces itself and is relaunched fresh.
+- **Recent apps in the dock** — 2D apps (sideloaded panels such as Quest Games Optimizer) were never reported to
+  the dock's three recent slots; the module reports the app you just opened to the dock's own view-model.
+- **Open / close state** — the classic dock is re-subscribed to the shell's app-status service, so open apps are
+  highlighted and its Close button closes them.
+- **Apps that will not reopen** — after a shell restart an app's task can be left with no process; opening it from
+  the dock then did nothing. A launch of an app whose process is not running now starts it in a fresh task.
+
+OpenXR play-space tools (height, offsets, space drag / turn, fling…) and the root system panel are a separate
+module: **[Quest Advanced Settings](https://github.com/xAstroBoy/quest-advanced-settings)**.
+
+### libshell builds
+Hook sites that can self-locate do so by signature (`scripts/reanchor.py <old.so> <new.so> --sigs` must show
+exactly one hit each). The rest are per-build addresses in `src/common/builds.h`; the running build is
+identified from the far-clip anchor and a site with offset `0` is reported as *not ported* instead of patched.
+
+| feature | 206 | 210.0.0.307 |
+|---|---|---|
+| far-clip, moonjump / fly, no-gravity, input capture, locomotion (pos / `warp` / walk), crashproof, no-menu | ✓ | ✓ |
+| unlimited jump / fly (per-frame config write, enabled after the live values are read back) | ✓ | ✓ |
+| teleport with yaw (`hsr.tp`, `hsr.rot`, bridge `rot` / `warp … yaw`) | ✓ | ✓ via `HomeLocomotionSystem::teleport`, resolved by RTTI (the old `nativeTeleportToCoordinates` message is gone from 210) |
+| world-time speed / freeze (`world <v>`), shader clock freeze / set | ✓ | ✓ |
+| `world setphase` | ✓ | layer stride 0x168, phase +0x8C — derived from the code, not yet confirmed on a HzAnim env |
+| dumper: cull / `renderables` / `envdump`, gtime | ✓ | ✓ |
+| dumper: skeleton, hzanim | ✓ | hooked, same offsets; needs a skinned env to confirm |
+| pin app to wall (`pinwall`) | ✓ | **not possible**: `HandlePinAppAtWall` no longer exists in libshell |
+| verbose logs | global poke | sets the `debug.logLevel=Verbose` property (applies at next shell start) |
+| debug-UI (`hsr.debugui 1`, opt-in) | — | `debugui.enabled` default flipped; untested |
+
+Porting to a new build: `scripts/libmatch.py <old.so> <new.so> NAME=0xVADDR…` finds a known function in the
+new binary (string references, vtable slot, caller position); `scripts/libq.py <so> dis|fn|xref|str|vt|regs|bytes`
+answers the follow-up questions. Add a row to `builds.h`, keep the old rows.
+
 ## Features (all opt-in via `hsr.*` system props / the bridge)
 | feature | what | control |
 |---|---|---|
@@ -44,11 +119,15 @@ src/
               rendertrace.cpp on-device dumper + the 127.0.0.1:27042 control server
               player.cpp     walk / rotate / pos (standalone Zygisk variant)
               unlock.cpp     unlock built-in hidden menus
-  core/       orchestrator.cpp  the ONE constructor that spawns every feature worker (a single ctor avoids the
+  common/     builds.h       per-build libshell addresses + build identification + fault-proof reads
+  core/       orchestrator.cpp  the ONE start that spawns every feature worker (a single ctor avoids the
                                 init-array GC that used to drop one feature in the merged build)
-  merge/      *_tu.cpp       thin wrappers so each feature TU links into the one libquestctl_aio.so
-build/        Android.mk  Application.mk        (ndk-build)
-scripts/      build_aio.py (LIEF: add the DT_NEEDED) · replace_lib.py (swap the .so into the apk) · build_and_deploy.sh
+              vector_entry.cpp  JNI_OnLoad for the Vector module · zygisk_entry.cpp for the Zygisk module
+  merge/      *_tu.cpp       thin wrappers so each feature TU links into the one .so
+vector/       the Vector module: AndroidManifest.xml · src/…/Entry.java · jni/Android.mk · build.sh
+build/        Android.mk  Application.mk        (ndk-build, DT_NEEDED flavour)
+scripts/      reanchor.py · libmatch.py · libq.py  (port anchors to a new libshell build)
+              build_aio.py (LIEF: add the DT_NEEDED) · replace_lib.py (swap the .so into the apk) · build_and_deploy.sh
 module/       service.sh (launch-first bind + arm props) · post-fs-data.sh · system/bin/questctl
 mcp/          quest_ctl_mcp.py · hsr_world_mcp.py   (Claude MCP: runtime inspect + control)
 ```

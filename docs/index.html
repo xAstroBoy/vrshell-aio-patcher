@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VrShell AIO</title>
+<meta name="description" content="Quest Home patcher for Meta Quest as a Vector module: jump, fly, far clip, world time, and fixes for the SystemUX dock.">
+<link rel="icon" href="icon.svg">
+<style>
+  :root { --bg:#0d1016; --card:#161a22; --line:#252b36; --fg:#e8eaed; --dim:#9aa0a8; --accent:#3d7bff; --accent2:#ffc83d; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+  a { color:#7fa8ff; }
+  .wrap { max-width:960px; margin:0 auto; padding:0 20px; }
+  header { padding:64px 0 40px; background:radial-gradient(1200px 400px at 50% -100px, #1b3fa855, transparent); }
+  .brand { display:flex; align-items:center; gap:18px; }
+  .brand img { width:72px; height:72px; border-radius:18px; }
+  h1 { font-size:clamp(28px,5vw,44px); margin:0; line-height:1.15; }
+  .tag { color:var(--dim); margin:14px 0 26px; font-size:18px; max-width:720px; }
+  .btns { display:flex; flex-wrap:wrap; gap:12px; }
+  .btn { display:inline-block; padding:11px 20px; border-radius:10px; text-decoration:none; font-weight:600; color:#fff; background:var(--accent); }
+  .btn.alt { background:transparent; border:1px solid var(--line); color:var(--fg); }
+  h2 { margin:48px 0 16px; font-size:24px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(270px,1fr)); gap:14px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:18px 18px 14px; }
+  .card h3 { margin:0 0 6px; font-size:17px; }
+  .card p { margin:0; color:var(--dim); font-size:15px; }
+  ol { padding-left:22px; } li { margin:6px 0; }
+  code { background:#1e2430; padding:2px 6px; border-radius:6px; font-size:14px; }
+  .note { border-left:3px solid var(--accent2); padding:4px 14px; color:var(--dim); }
+  footer { color:var(--dim); font-size:14px; padding:48px 0 40px; border-top:1px solid var(--line); margin-top:56px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <div class="brand"><img src="icon.svg" alt=""><h1>VrShell AIO</h1></div>
+    <p class="tag">An all-in-one patcher for Quest Home, loaded as a Vector module. It patches the running shell in memory — nothing on disk is changed — and fixes the dock Meta left half-wired.</p>
+    <div class="btns">
+      <a class="btn" href="https://github.com/xAstroBoy/vrshell-aio-patcher/releases/latest">Download</a>
+      <a class="btn alt" href="https://github.com/xAstroBoy/vrshell-aio-patcher">Source code</a>
+    </div>
+  </div>
+</header>
+<main class="wrap">
+  <h2>In Quest Home</h2>
+  <div class="grid">
+    <div class="card"><h3>Jumping</h3><p>Jump strength, unlimited air jumps or an exact count.</p></div>
+    <div class="card"><h3>Fly &amp; no gravity</h3><p>Hold jump to fly, set the lift, or float at your height.</p></div>
+    <div class="card"><h3>Stand anywhere</h3><p>Raise the walkable slope limit so you can stand on surfaces instead of sliding off.</p></div>
+    <div class="card"><h3>Far clip</h3><p>See distant geometry instead of having it cut off at 5 km.</p></div>
+    <div class="card"><h3>World time</h3><p>Slow, freeze or resume every animation in the environment.</p></div>
+    <div class="card"><h3>Control panel</h3><p>All of it from an app in the headset — numeric boxes, no limits, no adb.</p></div>
+  </div>
+
+  <h2>SystemUX dock fixes</h2>
+  <div class="grid">
+    <div class="card"><h3>Recent apps</h3><p>2D apps you open show up in the dock's recent slots again.</p></div>
+    <div class="card"><h3>Open &amp; close</h3><p>Open apps are highlighted and the Close button closes them.</p></div>
+    <div class="card"><h3>Apps that won't reopen</h3><p>An app whose window was left empty after a shell restart opens again.</p></div>
+    <div class="card"><h3>Menu that vanishes</h3><p>The system menu recovers by itself after Quest Home restarts.</p></div>
+  </div>
+
+  <h2>Install</h2>
+  <ol>
+    <li>Root the headset with Magisk and install the <a href="https://github.com/JingMatrix/Vector">Vector</a> framework.</li>
+    <li>Install <code>VrShellAIO.apk</code> from <a href="https://github.com/xAstroBoy/vrshell-aio-patcher/releases/latest">Releases</a>.</li>
+    <li>In Vector, enable it for <code>com.oculus.vrshell</code> and <code>com.oculus.systemux</code>.</li>
+    <li>Restart Quest Home: <code>adb shell am force-stop com.oculus.vrshell</code> (or reboot).</li>
+  </ol>
+  <p class="note">Built for VrShell 210.0.0.307 (also 206). Hooks that cannot find their target on another build are reported as not armed instead of being forced. Meta's own files are never redistributed here.</p>
+
+  <h2>Related</h2>
+  <p><a href="https://xastroboy.github.io/quest-advanced-settings/">Quest Advanced Settings</a> — height, play space and a root system panel for every game &nbsp;·&nbsp; <a href="https://xastroboy.github.io/Quest-Home-Editor/">Quest Home Editor</a> — edit and port Quest home environments.</p>
+</main>
+<footer><div class="wrap">Open source under the MIT License. Not affiliated with Meta. Use on hardware you own.</div></footer>
+</body>
+</html>

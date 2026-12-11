@@ -119,6 +119,39 @@ inline bool install_hook(uint8_t* fn,const uint32_t* code,int words){ size_t PG=
     uint32_t jmp[4]={0x58000050u,0xD61F0200u,(uint32_t)(t&0xFFFFFFFFu),(uint32_t)((uint64_t)t>>32)}; uintptr_t a=(uintptr_t)fn & ~(uintptr_t)(PG-1), b=((uintptr_t)fn+16+PG-1)&~(uintptr_t)(PG-1);
     if(mprotect((void*)a,b-a,PROT_READ|PROT_WRITE|PROT_EXEC)!=0)return false; memcpy(fn,jmp,16); mprotect((void*)a,b-a,PROT_READ|PROT_EXEC); __builtin___clear_cache((char*)fn,(char*)fn+16); return true; }
 
+// ── entry hook -> C callback ──────────────────────────────────────────────────
+// Overwrites fn[0..15] with a jump to a trampoline that saves x0..x17, x29, x30 and q0..q7,
+// calls cb(x0..x5 as the function received them), restores everything, runs the 4 relocated
+// prologue instructions and continues at fn+16. The callback may use floating point freely.
+// The caller guarantees fn's first 4 instructions are position-independent.
+inline bool install_entry_hook(uint8_t* fn, void* cb){
+    size_t PG=(size_t)sysconf(_SC_PAGESIZE); void* tr=mmap(nullptr,PG,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0); if(tr==MAP_FAILED)return false;
+    uintptr_t cont=(uintptr_t)fn+16, th=(uintptr_t)cb; uint32_t c[64]; int k=0;
+    c[k++]=0xA9AE7BFDu;                                     // STP X29,X30,[SP,#-0x120]!
+    c[k++]=0x910003FDu;                                     // MOV X29,SP
+    static const uint32_t sv[]={0xA90107E0u,0xA9020FE2u,0xA90317E4u,0xA9041FE6u,0xA90527E8u,0xA9062FEAu,0xA90737ECu,0xA9083FEEu,0xA90947F0u,   // STP X0..X17
+                                0xAD0507E0u,0xAD060FE2u,0xAD0717E4u,0xAD081FE6u};                                                             // STP Q0..Q7
+    for(uint32_t w:sv) c[k++]=w;
+    int ldrAt=k; c[k++]=0x58000010u;                        // LDR X16,[PC,#cb]  (x0..x5 still hold the arguments)
+    c[k++]=0xD63F0200u;                                     // BLR X16
+    for(uint32_t w:sv) c[k++]=w|0x00400000u;                // LDP X0..X17 / Q0..Q7
+    c[k++]=0xA8D27BFDu;                                     // LDP X29,X30,[SP],#0x120
+    memcpy(&c[k],fn,16); k+=4;                              // relocated prologue
+    c[k++]=0x58000050u; c[k++]=0xD61F0200u;                 // LDR X16,[PC,#8] ; BR X16
+    c[k++]=(uint32_t)(cont&0xFFFFFFFFu); c[k++]=(uint32_t)((uint64_t)cont>>32);
+    if(k&1) c[k++]=0xD503201Fu;                             // NOP: 8-align the literal
+    int lit=k; c[k++]=(uint32_t)(th&0xFFFFFFFFu); c[k++]=(uint32_t)((uint64_t)th>>32);
+    c[ldrAt]=0x58000010u|((uint32_t)((lit-ldrAt)&0x7FFFF)<<5);
+    memcpy(tr,c,(size_t)k*4); mprotect(tr,PG,PROT_READ|PROT_EXEC); __builtin___clear_cache((char*)tr,(char*)tr+(size_t)k*4);
+    uintptr_t t=(uintptr_t)tr; uint32_t jmp[4]={0x58000050u,0xD61F0200u,(uint32_t)(t&0xFFFFFFFFu),(uint32_t)((uint64_t)t>>32)};
+    uintptr_t a=(uintptr_t)fn & ~(uintptr_t)(PG-1), b=((uintptr_t)fn+16+PG-1)&~(uintptr_t)(PG-1);
+    if(mprotect((void*)a,b-a,PROT_READ|PROT_WRITE|PROT_EXEC)!=0)return false; memcpy(fn,jmp,16); mprotect((void*)a,b-a,PROT_READ|PROT_EXEC); __builtin___clear_cache((char*)fn,(char*)fn+16); return true; }
+
+// True when an instruction computes from its own address (cannot be relocated verbatim).
+inline bool is_pcrel(uint32_t w){
+    return (w&0x7C000000u)==0x14000000u || (w&0x1F000000u)==0x10000000u || (w&0xFF000010u)==0x54000000u ||
+           (w&0x7E000000u)==0x34000000u || (w&0x7E000000u)==0x36000000u || (w&0x3B000000u)==0x18000000u; }
+
 // arm64 encoders for detours
 inline uint32_t LDR_W (int rt,int rn,int off){ return 0xB9400000u|((uint32_t)(off>>2)<<10)|((uint32_t)rn<<5)|(uint32_t)rt; }
 inline uint32_t STR_W (int rt,int rn,int off){ return 0xB9000000u|((uint32_t)(off>>2)<<10)|((uint32_t)rn<<5)|(uint32_t)rt; }

@@ -17,12 +17,12 @@ from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP("hsr-world")
 
-SERIAL = os.environ.get("QUEST_SERIAL", "2G0YC5ZG5P09DS")
+SERIAL = os.environ.get("QUEST_SERIAL", "")          # adb serial or ip:port; empty = the only connected device
 PORT   = int(os.environ.get("HSR_RT_PORT", "27042"))
 
 def _adb(args, timeout=30):
     try:
-        r = subprocess.run(["adb", "-s", SERIAL] + args, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(["adb"] + (["-s", SERIAL] if SERIAL else []) + args, capture_output=True, text=True, timeout=timeout)
         return (r.stdout or "") + (("\n[stderr] " + r.stderr) if r.stderr.strip() else "")
     except Exception as e:
         return "[adb error] " + str(e)

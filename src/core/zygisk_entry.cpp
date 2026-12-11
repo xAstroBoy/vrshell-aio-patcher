@@ -170,10 +170,18 @@ public:
         if (!target_) { api_->setOption(DLCLOSE_MODULE_LIBRARY); return; }
         if (child_zygote) return;   // never patch a zygote; its real app fork gets its own preApp
 
-        // POST-DELIVERY TEST (zero crash risk): do NOTHING in pre except log (via LOGCAT, since kmsg
-        // is writable here as root). We rely on postAppSpecialize to spawn the workers.
-        LOGI("preApp vrshell pid=%d — deferring to postAppSpecialize (LOGCAT check)", getpid());
-        zdbg("preApp vrshell pid=%d — awaiting postAppSpecialize", getpid());
+        // DELIVERY (the real path): this Meta build delivers preAppSpecialize but NEVER
+        // postAppSpecialize, so we cannot wait for post to spawn the workers. Instead install a
+        // PURE-MEMORY inline hook on android_dlopen_ext right here (mprotect+memcpy, NO thread — the
+        // process must stay single-threaded through zygote specialization). The app calls
+        // android_dlopen_ext to load its native libs (incl. libshell) AFTER specialize; my_dlopen_ext
+        // then calls spawn_workers_once(), which is guarded by getuid()!=0 so it only fires once the
+        // process is the real app (never while still mid-specialize as root). Inline (not PLT) so it
+        // catches EVERY caller regardless of which lib triggers the libshell load.
+        if (install_dlopen_inline_hook())
+            zdbg("preApp vrshell pid=%d — android_dlopen_ext inline hook ARMED (workers spawn post-specialize)", getpid());
+        else
+            zdbg("preApp vrshell pid=%d — inline hook FAILED (falling back to postAppSpecialize if delivered)", getpid());
     }
 
     void postAppSpecialize(const AppSpecializeArgs*) override {

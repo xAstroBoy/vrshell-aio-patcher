@@ -68,11 +68,16 @@ static void* orch_boot(void*) {
     }
 
     // 3) Player-ctl (walk/rotate/pos) — small extra stagger, independent hook sites.
+    //    The standalone player TU duplicates what the AIO locomotion hook already provides
+    //    (position capture, teleport delta, walk) and still carries fixed 206 offsets, so
+    //    builds that ship the AIO hook leave it out (-DAIO_NO_PLAYER_TU).
+#ifndef AIO_NO_PLAYER_TU
     usleep(1000 * 1000);
     pthread_t tp;
     bool okP = pthread_create(&tp, nullptr, player_worker_entry, nullptr) == 0;
     if (okP) pthread_detach(tp);
     hu::feat_report("player-worker", okP, okP ? "spawned" : "pthread_create failed");
+#endif
 
     // (debug ungater removed — the ShellConfig flag-flip never actually unlocked the menus)
 
@@ -80,14 +85,26 @@ static void* orch_boot(void*) {
     return nullptr;
 }
 
+// One start, however we were loaded. Returns false when the boot thread could not be created.
+static bool g_orch_started = false;
+static bool orch_start(const char* how) {
+    if (g_orch_started) return true;
+    g_orch_started = true;
+    LOGI("ALL-IN-ONE start (%s) — launching orchestrator boot", how);
+    pthread_t t;
+    if (pthread_create(&t, nullptr, orch_boot, nullptr) == 0) { pthread_detach(t); return true; }
+    LOGE("orchestrator: boot pthread_create failed — NO features will arm");
+    return false;
+}
+
+// Explicit start for loaders that already know they are inside com.oculus.vrshell (the Vector
+// module's Java entry filters on package + process before it loads this library, see
+// core/vector_entry.cpp). Does not look at /proc/self/cmdline.
+extern "C" bool aio_orchestrator_start(const char* how) { return orch_start(how ? how : "explicit"); }
+
+// DT_NEEDED delivery (the .so baked into VrShell.apk): libshell's linker runs this constructor.
 __attribute__((constructor))
 static void orchestrator_ctor() {
-    static bool started = false;
-    if (started) return;
-    started = true;
     if (!orch_in_vrshell()) return;   // inert outside the vrshell host process
-    LOGI("ALL-IN-ONE ctor — libshell pulled us in; launching orchestrator boot");
-    pthread_t t;
-    if (pthread_create(&t, nullptr, orch_boot, nullptr) == 0) pthread_detach(t);
-    else LOGE("orchestrator: boot pthread_create failed — NO features will arm");
+    orch_start("ctor: libshell pulled us in");
 }

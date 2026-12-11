@@ -3,7 +3,7 @@
 idle menu/dock). Stdio JSON-RPC, no deps. Register in .mcp.json:
 
   "quest-ctl": { "command": "python", "args": ["magisk_quest_ctl/quest_ctl_mcp.py"],
-                 "env": { "QUESTCTL_SERIAL": "192.168.1.35:5555" } }
+                 "env": { "QUESTCTL_SERIAL": "<headset-ip>:5555" } }
 
 Requires the Magisk module installed (sh magisk_quest_ctl/install.sh)."""
 import sys, json, os, subprocess

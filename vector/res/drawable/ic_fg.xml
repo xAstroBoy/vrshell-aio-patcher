@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- VrShell AIO: a house (Quest Home) with a wrench across it (the patcher). 108dp adaptive canvas, art in the 66dp safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- house -->
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M54,28 L80,50 L74,50 L74,78 L34,78 L34,50 L28,50 Z"/>
+    <!-- door -->
+    <path android:fillColor="#FF1B4FD8"
+        android:pathData="M48,62 L60,62 L60,78 L48,78 Z"/>
+    <!-- wrench -->
+    <path android:fillColor="#FFFFC83D"
+        android:pathData="M70.5,56.5 a9,9 0 0,1 12.2,-11.3 l-6.2,6.2 l1.4,4.3 l4.3,1.4 l6.2,-6.2 a9,9 0 0,1 -11.3,12.2 L60.2,79.9 a4,4 0 0,1 -5.7,-5.7 Z"/>
+</vector>

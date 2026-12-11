@@ -43,6 +43,7 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <dlfcn.h>
+#include <elf.h>
 #include <sys/mman.h>
 #include <sys/system_properties.h>
 #include <android/log.h>
@@ -56,6 +57,7 @@
 // bind, visible in logcat "AIO-Status:" and readable by the MCP. Its inline g_feat[] registry
 // is the SAME instance the orchestrator + dumper write to (C++17 inline vars merge across TUs).
 #include "hookutil.h"
+#include "builds.h"            // per-build libshell anchors + fault-proof reads
 using hu::feat_report;
 
 // ============================================================================
@@ -68,9 +70,16 @@ using hu::feat_report;
 //    (0x58000050 = LDR X16,[PC,#8]) as a valid prologue too.
 //      prologue : ff 83 01 d1  fd 7b 04 a9  f4 4f 05 a9  fd 03 01 91
 //      kFarSig  : 08 cc 40 b9  09 5c 40 f9  08 79 1f 12  08 cc 00 b9   (@fn+0x1C)
+//    v210 moved the two fields by 8 (flags 0xCC->0xD4, holder 0xB8->0xC0), so the
+//    offset bytes are wildcarded and the holder offset is DECODED from the live
+//    `LDR X9,[X0,#holder]` at fn+0x20 instead of being hardcoded. The stack-guard
+//    load between prologue and body is part of the signature, which makes it
+//    unique on its own (checked on 206 and 210 with scripts/libq.py).
 static const uint8_t kFarPrologue[16] = { 0xff,0x83,0x01,0xd1, 0xfd,0x7b,0x04,0xa9, 0xf4,0x4f,0x05,0xa9, 0xfd,0x03,0x01,0x91 };
-static const uint8_t kFarSig[16]      = { 0x08,0xcc,0x40,0xb9, 0x09,0x5c,0x40,0xf9, 0x08,0x79,0x1f,0x12, 0x08,0xcc,0x00,0xb9 };
-static const int     kFarSigOff       = 0x1C;
+static const char*   kFarFnSig        = "ff 83 01 d1 fd 7b 04 a9 f4 4f 05 a9 fd 03 01 91 54 d0 3b d5 88 16 40 f9 a8 83 1f f8 "
+                                        "08 ?? 40 b9 09 ?? 40 f9 08 79 1f 12 08 ?? 00 b9";
+static const int     kFarBodyOff      = 0x1C;        // body (after the 7-insn prologue) starts here
+static const int     kFarHolderInsn   = 0x20;        // LDR X9,[X0,#holder]
 
 // ── FEATURE 2 + 3: locomotion — SlideLocomotionController_update.
 //    UNIQUE run at fn+0x34 (the two ??-b4 are CBZ branch immediates, PC-rel):
@@ -81,9 +90,14 @@ static const int     kFarSigOff       = 0x1C;
 //    IDA-confirmed fields: config=*(a2+400); numAirJumps=*(config+44) (compared
 //    > airJumpCount to gate each mid-air jump); jumpInitialVelocity=*(config+32);
 //    locomotion output a3+144=newPos, a3+176=per-frame move delta (v127).
-static const char*    kLocoSig    = "3a c0 40 f9 ?? ?? ?? b4 36 c8 40 f9 f4 03 01 aa ?? ?? ?? b4 99 d6 40 f9 03 3c 00 f9";  // v206 (X23->X26, X26->X25 regalloc; was 37.. / 9a..)
-static const int      kLocoSigOff = 0x34;
-static const uint32_t kLocoProlog = 0xD103C3FFu;   // SUB SP,SP,#0xF0 (v206 loco fn entry word; was 0xD10583FF / #0x160)
+//    Register-agnostic: the LDR/MOV destination registers drift with every build's
+//    regalloc, and so does the `this` field in the trailing STR X3,[X0,#..] (0x78 on
+//    206, 0x68 on 210), so only the a2 struct-offset loads (X1+0x180/0x190, Xn+0x1A8)
+//    are fixed. Unique on 206 (@0xedac64) and 210 (@0xa6ab58). The frame size also
+//    drifts (#0xF0 / #0x160 / #0x150), so the function start is found by walking
+//    back from the hit to the nearest `SUB SP,SP,#imm` instead of a fixed distance.
+static const char*    kLocoSig    = "?? c0 40 f9 ?? ?? ?? b4 ?? c8 40 f9 ?? 03 01 aa ?? ?? ?? b4 ?? d6 40 f9 03 ?? 00 f9";
+static const int      kLocoMaxBack = 0x60;         // prologue length never exceeded 0x38 so far
 
 // ── FEATURE 3: ShellApp teleport — nativeTeleportToCoordinates.
 //    Brackets the g_ShellApp ADRP/LDR pair (?? ?? ?? 90 = ADRP, ?? ?? 40 f9 = LDR):
@@ -135,10 +149,13 @@ static const int      kDuPortD      = 0x190;       // debugui.localPort      (0x
 //      fd 7b ba a9 fc 6f 01 a9 fd 03 00 91 fa 67 02 a9
 //      f8 5f 03 a9 f6 57 04 a9 f4 4f 05 a9 ff 43 07 d1
 //      5c d0 3b d5 88 17 40 f9 a8 83 1e f8 28 00 40 f9
-static const uint8_t kInitAssetSig[48] = {
-    0xfd,0x7b,0xba,0xa9, 0xfc,0x6f,0x01,0xa9, 0xfd,0x03,0x00,0x91, 0xfa,0x67,0x02,0xa9,
-    0xf8,0x5f,0x03,0xa9, 0xf6,0x57,0x04,0xa9, 0xf4,0x4f,0x05,0xa9, 0xff,0x43,0x07,0xd1,
-    0x5c,0xd0,0x3b,0xd5, 0x88,0x17,0x40,0xf9, 0xa8,0x83,0x1e,0xf8, 0x28,0x00,0x40,0xf9 };
+//    v210: the frame grew (0x1D0 -> 0x210) and the stack-guard base moved X28 -> X23,
+//    so those bytes are wildcarded; the sibling functions that share the prologue are
+//    told apart by what follows instead: STR X6,[SP,#0xD0]; CBNZ X8; MOV W19,WZR;
+//    MOV Wn,#0xFD. Unique on 206 (@0xc1b050) and 210 (@0x9268a4).
+static const char* kInitAssetSig =
+    "fd 7b ba a9 fc 6f 01 a9 fd 03 00 91 fa 67 02 a9 f8 5f 03 a9 f6 57 04 a9 f4 4f 05 a9 ff ?? ?? d1 "
+    "?? d0 3b d5 ?? ?? 40 f9 a8 83 1e f8 28 00 40 f9 e6 6b 00 f9 ?? ?? 00 b5 f3 03 1f 2a ?? 1f 80 52";
 
 // ============================================================================
 //  Player-control command block — lives in an mmap'd page (NOT module .data).
@@ -169,6 +186,11 @@ struct CmdBlock {
     volatile uint32_t jbtn_off;     // +136: HsrPlayerInput offset of the JUMP button's pressed byte (once found)
     volatile uint32_t nogravity;    // +140: 1 = zero the vertical velocity every frame (no fall after teleport) —
                                     //       the editor "Player" gizmo / MCP `nogravity` toggle. Baked into ccmove @+140.
+    volatile uint32_t cfg_ok;       // +144: 1 = the locomotion config layout was validated; the loco trampoline only
+                                    //       writes numAirJumps / jumpInitialVelocity while this is set.
+    volatile float    slope_deg;    // +148: walkable slope limit override in degrees (0 = use the game's own)
+    volatile uint32_t naj_p1;       // +152: numAirJumps to store each frame, PLUS ONE (0 = leave the config alone)
+    volatile uint32_t jumpvel_bits; // +156: jumpInitialVelocity to store each frame, float bits (0 = leave alone)
 };
 
 // ============================================================================
@@ -287,35 +309,52 @@ static uint8_t* scan_seg(uint8_t* lo, uint8_t* hi, const uint8_t* b, const uint8
     return nullptr;
 }
 
-// ---- FEATURE 1 locator: kFarSig @ +0x1C, disambiguated by the prologue ----
+// ---- FEATURE 1 locator: the whole function head (prologue + stack guard + body) ----
+// Once the far-clip hook is installed the first 16 bytes are our jump stub, so a re-scan
+// (the dumper looks for the same anchor) matches on the part after the prologue instead.
 static uint8_t* cb_find_far(uint8_t* lo, uint8_t* hi) {
-    uint8_t* end = hi - sizeof kFarSig;
-    for (uint8_t* p = lo; p <= end; ++p) {
-        if (memcmp(p, kFarSig, sizeof kFarSig) != 0) continue;
-        uint8_t* fn = p - kFarSigOff;
-        if (fn >= lo && (memcmp(fn, kFarPrologue, sizeof kFarPrologue) == 0 || *(uint32_t*)fn == 0x58000050u)) return fn;
+    static uint8_t b[64], m[64]; static int n = 0; if (!n) n = parse_sig(kFarFnSig, b, m, sizeof b);
+    uint8_t* p = scan_seg(lo, hi, b, m, n);
+    if (p) return p;
+    for (p = scan_seg(lo + 16, hi, b + 16, m + 16, n - 16); p; p = scan_seg(p + 1, hi, b + 16, m + 16, n - 16)) {
+        uint8_t* fn = p - 16;
+        if (fn >= lo && *(uint32_t*)fn == 0x58000050u) return fn;
     }
     return nullptr;
 }
 static uint8_t* find_far() { return for_each_exec_seg(cb_find_far); }
+// The dumper TU anchors on the same function (it identifies the build + load bias from it).
+extern "C" uint8_t* aio_find_far_anchor() { return find_far(); }
 
-// ---- FEATURE 5 locator: kInitAssetSig (48-byte fixed prologue, unique) ----
+// ---- FEATURE 5 locator: kInitAssetSig (masked prologue + first body insns, unique) ----
 static uint8_t* cb_find_init_asset(uint8_t* lo, uint8_t* hi) {
-    uint8_t* end = hi - sizeof kInitAssetSig;
-    for (uint8_t* p = lo; p <= end; ++p)
-        if (memcmp(p, kInitAssetSig, sizeof kInitAssetSig) == 0) return p;
+    static uint8_t b[96], m[96]; static int n = 0; if (!n) n = parse_sig(kInitAssetSig, b, m, sizeof b);
+    uint8_t* p = scan_seg(lo, hi, b, m, n);
+    if (p) return p;
+    // already wrapped: the first 16 bytes are our jump stub, match on the rest
+    for (p = scan_seg(lo + 16, hi, b + 16, m + 16, n - 16); p; p = scan_seg(p + 1, hi, b + 16, m + 16, n - 16)) {
+        uint8_t* fn = p - 16;
+        if (fn >= lo && *(uint32_t*)fn == 0x58000050u) return fn;
+    }
     return nullptr;
 }
 static uint8_t* find_init_asset() { return for_each_exec_seg(cb_find_init_asset); }
 
-// ---- FEATURE 2/3 locator: loco sig -> func start (hit - 0x34), confirm entry word ----
+// ---- FEATURE 2/3 locator: loco sig -> walk back to the function's SUB SP,SP,#imm ----
+// Before the hook the entry word is `SUB SP,SP,#frame`; after it, our jump stub. The word
+// in front of a function start is the previous function's tail (RET / B / BL / UDF pad).
 static uint8_t* cb_find_loco(uint8_t* lo, uint8_t* hi) {
     static uint8_t b[64], m[64]; static int n = 0; if (!n) n = parse_sig(kLocoSig, b, m, sizeof b);
-    uint8_t* p = scan_seg(lo, hi, b, m, n);
-    while (p) {
-        uint8_t* fn = p - kLocoSigOff;
-        if (fn >= lo && *(uint32_t*)fn == kLocoProlog) return fn;
-        p = scan_seg(p + 1, hi, b, m, n);
+    for (uint8_t* p = scan_seg(lo, hi, b, m, n); p; p = scan_seg(p + 1, hi, b, m, n)) {
+        if (((uintptr_t)p & 3) != 0) continue;
+        for (int back = 0x20; back <= kLocoMaxBack; back += 4) {
+            uint8_t* fn = p - back;
+            if (fn < lo + 4) break;
+            uint32_t w = *(uint32_t*)fn, prev = *(uint32_t*)(fn - 4);
+            bool entry = (w & 0xFFC003FFu) == 0xD10003FFu || w == 0x58000050u;
+            bool tail  = prev == 0xD65F03C0u || (prev & 0x7C000000u) == 0x14000000u || prev == 0 || prev == 0xD503201Fu;
+            if (entry && tail) return fn;
+        }
     }
     return nullptr;
 }
@@ -359,32 +398,64 @@ static inline uint32_t LDR_XLIT(int rt,int n_words){ return 0x58000000u | (((uin
 // ============================================================================
 //  FEATURE 1 — far-clip hook on fn__EFA9D0
 // ============================================================================
+//  The per-eye far planes live at cam+164 / cam+188 where
+//      cam = *( *( *(a1 + holder) ) + 120 )            (holder: 0xB8 on 206, 0xC0 on 210)
+//  The chain used to be walked by a hand-assembled trampoline that stored blindly. It is a
+//  C callback now, and the FIRST frames are a validation phase: every hop is read through
+//  process_vm_readv (a wrong layout returns an error instead of crashing the shell) and
+//  the two current values must look like far planes before anything is written. Only then
+//  does it switch to the plain per-frame store. If a build moves the chain, far-clip
+//  reports FAILED with the values it saw and the shell is left untouched.
+static int               g_far_holder = 0;      // decoded from LDR X9,[X0,#holder]
+static uint32_t          g_far_bits   = 0;      // requested far plane (float bits)
+static volatile int      g_far_state  = 0;      // 0 validating, 1 armed, -1 rejected
+static volatile uint32_t g_far_bad    = 0;
+static bool far_plausible(uint32_t bits) { float f; memcpy(&f, &bits, 4); return f >= 50.0f && f <= 1.0e9f; }
+extern "C" __attribute__((used))
+void aio_far_cb(uint64_t a1, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {
+    int st = g_far_state;
+    if (st < 0 || !a1) return;
+    if (st == 0) {
+        uint64_t holder = 0, mgr = 0, cam = 0; uint32_t l = 0, r = 0;
+        if (!lsb::safe_rd(a1 + (uint64_t)g_far_holder, &holder, 8) || !holder) return;   // not built yet
+        if (!lsb::safe_rd(holder, &mgr, 8) || !mgr) return;
+        if (!lsb::safe_rd(mgr + 120, &cam, 8) || !cam) return;
+        if (!lsb::safe_rd(cam + 164, &l, 4) || !lsb::safe_rd(cam + 188, &r, 4)) return;
+        if (!far_plausible(l) || !far_plausible(r)) {
+            if (++g_far_bad == 600) {
+                float fl, fr; memcpy(&fl, &l, 4); memcpy(&fr, &r, 4);
+                char d[96]; snprintf(d, sizeof d, "cam+164/188 = %g / %g: not far planes (layout moved)", fl, fr);
+                g_far_state = -1; feat_report("far-clip", false, d);
+            }
+            return;
+        }
+        float fl, fr, want; memcpy(&fl, &l, 4); memcpy(&fr, &r, 4); memcpy(&want, &g_far_bits, 4);
+        char d[96]; snprintf(d, sizeof d, "cam far %.0f/%.0f -> %.0f", fl, fr, want);
+        LOGI("FAR-CLIP validated: holder=+0x%x %s", g_far_holder, d);
+        g_far_state = 1; feat_report("far-clip", true, d);
+        *(volatile uint32_t*)(cam + 164) = g_far_bits; *(volatile uint32_t*)(cam + 188) = g_far_bits;
+        return;
+    }
+    uint64_t holder = *(volatile uint64_t*)(a1 + (uint64_t)g_far_holder); if (!holder) return;
+    uint64_t mgr = *(volatile uint64_t*)holder;                            if (!mgr) return;
+    uint64_t cam = *(volatile uint64_t*)(mgr + 120);                       if (!cam) return;
+    *(volatile uint32_t*)(cam + 164) = g_far_bits;                         // left eye far
+    *(volatile uint32_t*)(cam + 188) = g_far_bits;                         // right eye far
+}
+
 static void apply_farclip(uint8_t* fn, float farVal) {
-    uint32_t fb; { float ff = farVal; memcpy(&fb, &ff, 4); }
-    uintptr_t cont = (uintptr_t)fn + 16;
-    uint32_t code[18] = {
-        0xF9405C09u,                                                 // LDR  X9,[X0,#184]   ; *(a1+184)
-        0xB4000129u,                                                 // CBZ  X9,+9 (skip)
-        0xF9400129u,                                                 // LDR  X9,[X9]         ; mgr
-        0xB40000E9u,                                                 // CBZ  X9,+7 (skip)
-        0xF9403D29u,                                                 // LDR  X9,[X9,#120]    ; cam
-        0xB40000A9u,                                                 // CBZ  X9,+5 (skip)
-        0x52800000u | (uint32_t)((fb & 0xFFFF) << 5) | 10u,          // MOVZ W10,#far_lo
-        0x72A00000u | (uint32_t)(((fb >> 16) & 0xFFFF) << 5) | 10u,  // MOVK W10,#far_hi,LSL#16
-        0xB900A52Au,                                                 // STR  W10,[X9,#164]   ; left eye far
-        0xB900BD2Au,                                                 // STR  W10,[X9,#188]   ; right eye far
-        0xD10183FFu,                                                 // (skip) relocated prologue: SUB SP,SP,#0x60
-        0xA9047BFDu,                                                 // STP X29,X30,[SP,#0x40]
-        0xA9054FF4u,                                                 // STP X20,X19,[SP,#0x50]
-        0x910103FDu,                                                 // ADD X29,SP,#0x40
-        0x58000049u,                                                 // LDR X9,[PC,#8]       ; cont
-        0xD61F0120u,                                                 // BR  X9
-        (uint32_t)(cont & 0xFFFFFFFFu),
-        (uint32_t)((uint64_t)cont >> 32),
-    };
-    if (install_hook(fn, code, 18)) { LOGI("FAR-CLIP killed: fn__EFA9D0@0x%" PRIxPTR " far=%.0f", (uintptr_t)fn, farVal);
-        char d[64]; snprintf(d,sizeof d,"cam far=%.0f (auto)", farVal); feat_report("far-clip", true, d); }
-    else                            { LOGW("far-clip: install failed (left stock)"); feat_report("far-clip", false, "install_hook failed"); }
+    if (*(volatile uint32_t*)fn == 0x58000050u) { LOGW("far-clip already hooked — skipping"); return; }
+    uint32_t ld = *(volatile uint32_t*)(fn + kFarHolderInsn);
+    if ((ld & 0xFFC003FFu) != 0xF9400009u || memcmp(fn, kFarPrologue, sizeof kFarPrologue) != 0) {
+        LOGW("far-clip: unexpected head (insn@+0x20=%08x) — left stock", ld);
+        feat_report("far-clip", false, "holder load / prologue mismatch"); return;
+    }
+    g_far_holder = (int)(((ld >> 10) & 0xFFFu) << 3);              // LDR X9,[X0,#imm12*8]
+    memcpy(&g_far_bits, &farVal, 4);
+    if (hu::install_entry_hook(fn, (void*)aio_far_cb)) {
+        LOGI("FAR-CLIP hooked: fn@0x%" PRIxPTR " holder=+0x%x far=%.0f (validating layout)", (uintptr_t)fn, g_far_holder, farVal);
+        feat_report("far-clip", false, "hooked, waiting for a rendered frame to validate");
+    } else { LOGW("far-clip: install failed (left stock)"); feat_report("far-clip", false, "install_entry_hook failed"); }
 }
 
 // ============================================================================
@@ -395,12 +466,16 @@ static void apply_farclip(uint8_t* fn, float farVal) {
 //  (MOV X0,#0 ; RET) so it never shows -> the shell lands straight in the env, no menu.
 //  Prologue-VERIFIED vs the IDB (device build == IDB, prologue-confirmed) so a stale
 //  offset can NEVER patch wrong code. base = far-clip anchor fn - 0xEFA9D0. Toggle: hsr.nonav.
-static const uint8_t kNavPrologue[16] = {0xff,0x03,0x06,0xd1,0xfd,0x7b,0x15,0xa9,0xfc,0x57,0x16,0xa9,0xf4,0x4f,0x17,0xa9};  // v206 SUB SP,#0x180; STP X29,X30,[SP,#0x150]; ... (was #0x50 frame)
-static void apply_nonav(uint8_t* base) {
-    if (!base) { feat_report("no-menu", false, "libshell base unknown"); return; }
-    uint8_t* fn = base + 0x106032C;                                   // NavigatorController (show) — live v206 APK
-    if (memcmp(fn, kNavPrologue, 16) != 0) {
-        LOGW("no-menu: NavigatorController@%p prologue MISMATCH (build!=IDB) -> SKIP", fn);
+//  The address + expected prologue come from the per-build table (common/builds.h); the build
+//  is identified from the far-clip anchor, so an unknown build skips instead of guessing.
+static void apply_nonav(uint8_t* far_fn) {
+    uint8_t* base = nullptr;
+    const lsb::Build* bld = lsb::identify(far_fn, &base);
+    if (!bld) { LOGW("no-menu: libshell build not in the table -> SKIP"); feat_report("no-menu", false, "unknown libshell build"); return; }
+    LOGI("libshell build %s, base @ %p", bld->name, (void*)base);
+    uint8_t* fn = lsb::site(base, bld->nav);
+    if (!fn) {
+        LOGW("no-menu: NavigatorController site missing / prologue MISMATCH on build %s -> SKIP", bld->name);
         feat_report("no-menu", false, "NavigatorController prologue mismatch"); return; }
     uint32_t code[2] = {0xD2800000u, 0xD65F03C0u};                   // MOV X0,#0 ; RET
     size_t PG=(size_t)sysconf(_SC_PAGESIZE); uintptr_t a=(uintptr_t)fn & ~(uintptr_t)(PG-1);
@@ -483,6 +558,57 @@ static void apply_ccmove(uint8_t* loco, CmdBlock* cmd) {
 }
 
 // ============================================================================
+//  STAND ON ANYTHING — widen the game's own "is this ground walkable" test.
+//
+//  The player is a PhysX capsule controller (PxCapsuleControllerDesc, nonWalkableMode =
+//  ePREVENT_CLIMBING, so PhysX itself never forces a slide). The sliding comes from
+//  PhysxCharacterController::move: after the sweep it takes the ground normal (this+0x230),
+//  dots it with up and compares against cos(slopeLimitDegrees) from the character-controller
+//  component:        supported (this+0x213) = dot(normal, up) >= cos(limit) + eps
+//  Only when `supported` is set does it clear the fall/slide accumulators and hand control
+//  back; otherwise you keep sliding with no say over direction, and a jump from there starts
+//  from that state. Environment collision that is even slightly tilted, faceted or built from
+//  coarse triangles fails the stock limit, which is the "can't stand on it" behaviour.
+//
+//  Hook: the 4 instructions that finish the dot product, right before `FMUL S0,Sdeg,Srad`.
+//  The trampoline re-runs them and then replaces Sdeg (the limit in degrees, just loaded from
+//  the component) with cmd.slope_deg when that is non-zero. Live-tunable: `setprop
+//  hsr.slopelimit <degrees>` (default 89 = any surface that faces up at all; 0 = stock).
+//  PhysX's own climb limit is untouched, so this changes where you can STAND, not what you
+//  can walk up.
+// ============================================================================
+static const char* kSlopeSig = "?? ?? 40 bd ?? ?? ?? 3d ?? ?? ?? ?? ?? ?? ?? bd 00 dc 21 6e 01 d4 20 2e 00 04 14 5e ?? 28 20 1e ?? 08 ?? 1e";
+static const int   kSlopeSiteOff = 0x10;
+static void apply_slope(CmdBlock* cmd) {
+    uint8_t* hit = find_sig(kSlopeSig);
+    if (!hit) { LOGW("slope: walkable-test site not found on this build — left stock");
+                feat_report("stand-anywhere", false, "slope test site not found on this build"); return; }
+    uint8_t* site = hit + kSlopeSiteOff;
+    const uint32_t* s = (const uint32_t*)site;
+    uint32_t mul = s[4];                                               // FMUL S0,Sdeg,Srad
+    if ((mul & 0xFFE0FC1Fu) != 0x1E200800u || hu::is_pcrel(s[0]) || hu::is_pcrel(s[1]) || hu::is_pcrel(s[2]) || hu::is_pcrel(s[3])) {
+        feat_report("stand-anywhere", false, "slope test site has an unexpected shape"); return; }
+    uint32_t deg = (mul >> 5) & 31u;                                   // register holding the limit in degrees
+    uintptr_t cont = (uintptr_t)site + 16;
+    uint32_t c[16]; int n = 0;
+    memcpy(&c[n], site, 16); n += 4;                                   // the 4 originals (dot product)
+    int ldrcmd = n++;                                                  // LDR X16,[PC,#cmdq]
+    c[n++] = LDR_W(17, 16, 148);                                       // W17 = cmd.slope_deg (float bits)
+    c[n++] = CBZ_W(17, 2);                                             // 0 -> keep the component's own limit
+    c[n++] = 0x1E270000u | (17u << 5) | deg;                           // FMOV Sdeg,W17
+    c[n++] = 0x58000050u;                                              // LDR X16,[PC,#8]
+    c[n++] = 0xD61F0200u;                                              // BR  X16 -> site+16
+    c[n++] = (uint32_t)(cont & 0xFFFFFFFFu); c[n++] = (uint32_t)((uint64_t)cont >> 32);
+    int cmdq = n; c[n++] = (uint32_t)((uintptr_t)cmd & 0xFFFFFFFFu); c[n++] = (uint32_t)((uint64_t)(uintptr_t)cmd >> 32);
+    c[ldrcmd] = LDR_XLIT(16, cmdq - ldrcmd);
+    if (install_hook(site, c, n)) {
+        LOGI("SLOPE: walkable test @0x%" PRIxPTR " hooked (limit reg S%u, override %.1f deg)", (uintptr_t)site, deg, (double)cmd->slope_deg);
+        char d[96]; snprintf(d, sizeof d, "walkable slope limit %.0f deg (hsr.slopelimit; 0 = stock)", (double)cmd->slope_deg);
+        feat_report("stand-anywhere", true, d);
+    } else feat_report("stand-anywhere", false, "install failed");
+}
+
+// ============================================================================
 //  INPUT capture — hook HsrPlayerInput_vf4 at loc_13F01B0 (X0 = the HsrPlayerInput component, which holds the
 //  raw per-frame ButtonState array). Store it to cmd.hpi_addr so the worker can read the un-latched jump button
 //  ("pressed" bytes at +0x50/+0xA0/+0xC2/+0xF2/+0x122/+0x152/+0x182/+0x1B2/+0x1E2) for a clean hold-to-fly gate.
@@ -492,11 +618,30 @@ static void apply_ccmove(uint8_t* loco, CmdBlock* cmd) {
 // in one). It happens to still sit at the loco-relative offset on 205.0.0.286.540 (moved +0x60 with
 // loco, unlike move() which moved +0x18), but self-locating survives independent drift and never
 // blind-patches on a miss. Confirmed unique @ file 0x13f0210.
-static const uint8_t kHpiSig[16] = { 0x28,0x20,0x40,0x79, 0x29,0x04,0x40,0xf9,
-                                     0x4a,0x00,0x80,0x52, 0x08,0x40,0x00,0x79 };
+//
+// v210: the four instructions kept their shape but changed registers (W8/X9/W10 became
+// W9/X10/X8), so a byte-exact 16-byte signature of the site no longer hits. The function HEAD
+// is identical across builds, so that is the signature now and the site is its +0x30 (the
+// target of the head's `B.NE`), checked instruction by instruction before anything is written:
+//      LDRH Wa,[X1,#0x10] ; LDR Xb,[X1,#8] ; <anything not PC-relative> ; STRH Wa,[X0,#0x20]
+// The four originals are copied verbatim into the trampoline, which uses X16 only (the
+// intra-procedure scratch register, never live inside a function body), so whatever
+// registers the build picked stay intact.
+static const char* kHpiFnSig = "28 84 41 39 1f 05 00 71 41 01 00 54 28 c0 40 79 29 2c 40 f9 08 40 1e 79";
+static const int   kHpiSiteOff = 0x30;
 static uint8_t* cb_find_hpi(uint8_t* lo, uint8_t* hi) {
-    uint8_t* end = hi - sizeof kHpiSig;
-    for (uint8_t* p = lo; p <= end; ++p) if (memcmp(p, kHpiSig, sizeof kHpiSig) == 0) return p;
+    static uint8_t b[32], m[32]; static int n = 0; if (!n) n = parse_sig(kHpiFnSig, b, m, sizeof b);
+    for (uint8_t* p = scan_seg(lo, hi, b, m, n); p; p = scan_seg(p + 1, hi, b, m, n)) {
+        if (p + kHpiSiteOff + 16 > hi) break;
+        const uint32_t* s = (const uint32_t*)(p + kHpiSiteOff);
+        if (s[0] == 0x58000050u) return p + kHpiSiteOff;                       // already hooked
+        bool ok = (s[0] & 0xFFFFFFE0u) == 0x79402020u                           // LDRH Wa,[X1,#0x10]
+               && (s[1] & 0xFFFFFFE0u) == 0xF9400420u                           // LDR  Xb,[X1,#8]
+               && !hu::is_pcrel(s[2])
+               && (s[3] & 0xFFFFFFE0u) == 0x79004000u                           // STRH Wa,[X0,#0x20]
+               && (s[3] & 31u) == (s[0] & 31u);
+        if (ok) return p + kHpiSiteOff;
+    }
     return nullptr;
 }
 static uint8_t* find_hpi() { return for_each_exec_seg(cb_find_hpi); }
@@ -506,19 +651,17 @@ static void apply_hpi(uint8_t* loco, CmdBlock* cmd) {
     uint8_t* fn = find_hpi();
     if (!fn) { LOGW("hpi: HsrPlayerInput_vf4 sig not found (build drift) — left stock");
         feat_report("input-capture", false, "HsrPlayerInput sig not found (drift)"); return; }
+    if (*(volatile uint32_t*)fn == 0x58000050u) { LOGW("hpi already hooked — skipping"); return; }
     uintptr_t cont = (uintptr_t)fn + 16;           // resume after the 4 relocated insns
     uint32_t c[16]; int n = 0;
-    int ldrcmd=n++;                      // LDR X10,[PC,#cmdq]
-    c[n++]=0xF9004140u;                  // STR X0,[X10,#128]   cmd.hpi_addr = HsrPlayerInput
-    c[n++]=0x79402028u;                  // LDRH W8,[X1,#0x10]   (reloc)
-    c[n++]=0xF9400429u;                  // LDR X9,[X1,#8]
-    c[n++]=0x5280004Au;                  // MOV W10,#2  (re-sets W10=2 as the original expects)
-    c[n++]=0x79004008u;                  // STRH W8,[X0,#0x20]
-    c[n++]=0x58000050u;                  // LDR X16,[PC,#8]   (X16, not X9 — preserve X9 for the original)
-    c[n++]=0xD61F0200u;                  // BR X16 -> 0x13F01C0
+    int ldrcmd=n++;                      // LDR X16,[PC,#cmdq]
+    c[n++]=0xF9004200u;                  // STR X0,[X16,#128]   cmd.hpi_addr = HsrPlayerInput
+    memcpy(&c[n], fn, 16); n+=4;         // the 4 originals, verbatim (all register-relative)
+    c[n++]=0x58000050u;                  // LDR X16,[PC,#8]
+    c[n++]=0xD61F0200u;                  // BR X16 -> site+16
     c[n++]=(uint32_t)(cont & 0xFFFFFFFFu); c[n++]=(uint32_t)((uint64_t)cont>>32);
     int cmdq=n; c[n++]=(uint32_t)((uintptr_t)cmd & 0xFFFFFFFFu); c[n++]=(uint32_t)((uint64_t)(uintptr_t)cmd>>32);
-    c[ldrcmd]=LDR_XLIT(10, cmdq-ldrcmd);
+    c[ldrcmd]=LDR_XLIT(16, cmdq-ldrcmd);
     if (install_hook(fn, c, n)) { LOGI("HPI: HsrPlayerInput_vf4@0x%" PRIxPTR " hooked (capture component)", (uintptr_t)fn);
         feat_report("input-capture", true, "raw controller buttons -> jump bind"); }
     else                        { LOGW("hpi: install failed (left stock)");
@@ -533,7 +676,7 @@ static void apply_hpi(uint8_t* loco, CmdBlock* cmd) {
 // ============================================================================
 static void apply_locomotion(uint8_t* lf, CmdBlock* cmd, bool wantJump, bool wantFly, float flyvel) {
     uintptr_t cont = (uintptr_t)lf + 16;
-    uint32_t c[96]; int n = 0;
+    uint32_t c[128]; int n = 0; int ldrGate = -1;
     // X19/X20 are callee-saved; the original update preserves them across its body, so we capture a2/a3
     // into X19/X20 before the BL and read them back after. The original prologue (relocated below) is what
     // pushes/restores X19/X20 — but since WE clobber them before that prologue runs, we save/restore X19/X20
@@ -545,17 +688,31 @@ static void apply_locomotion(uint8_t* lf, CmdBlock* cmd, bool wantJump, bool wan
     c[n++]=0xAA0203F4u;                  // MOV X20,X2         X20 = a3 (locomotion output)
     int bl=n++;                          // BL origcall (patched) — run the original update body
     // ---- post: config = *(a2+400) = *(X19+400); apply jump/fly each frame ----
-    if (wantJump || wantFly) {
+    //      The stores happen HERE, in the frame that just used the config, never from another
+    //      thread: the config object is freed and its memory reused when the environment goes
+    //      away, and a pointer captured in an earlier frame then points into something else (a
+    //      delayed write of 9999 landed in a std::vector's begin pointer and crashed the shell).
+    //      They are also gated on cmd.cfg_ok, which the worker sets only after it has read the
+    //      live values back and they look like a jump velocity and a jump count.
+    //      The VALUES come from the command block (cmd.naj_p1 / cmd.jumpvel_bits), not from
+    //      constants baked into the trampoline, so the control panel / bridge `set` can change
+    //      jump strength and air jumps while the shell runs.
+    (void)wantJump; (void)wantFly; (void)flyvel;
+    {
+        ldrGate=n++;                     // LDR X10,[PC,#cmdq] (patched)
+        c[n++]=LDR_W(11,10,144);         // W11 = cmd.cfg_ok
+        int cbzG=n++;                    // CBZ W11, skip_cfg
         c[n++]=0xF9400000u | (uint32_t)((400>>3)<<10) | (19u<<5) | 9u;  // LDR X9,[X19,#400]  config
         int cbzJ=n++;                    // CBZ X9, skip_cfg
-        if (wantJump) { c[n++]=0x5284E1EAu; c[n++]=STR_W(10,9,44); }    // MOVZ W10,#9999 ; STR W10,[X9,#44]
-        if (wantFly)  {
-            uint32_t fvb; { float fv=flyvel; memcpy(&fvb,&fv,4); }
-            c[n++]=0x52800000u | ((fvb & 0xFFFFu)<<5) | 11u;            // MOVZ W11,#flyvel_lo
-            c[n++]=0x72A00000u | (((fvb>>16)&0xFFFFu)<<5) | 11u;        // MOVK W11,#flyvel_hi,LSL#16
-            c[n++]=STR_W(11,9,32);                                      // STR W11,[X9,#32] jumpInitialVelocity
-        }
-        int skipJ=n; c[cbzJ]=CBZ_W(9, skipJ-cbzJ);
+        c[n++]=LDR_W(11,10,152);         // W11 = cmd.naj_p1
+        c[n++]=CBZ_W(11,3);              //   0 -> leave numAirJumps
+        c[n++]=0x5100056Bu;              // SUB W11,W11,#1
+        c[n++]=STR_W(11,9,44);           // config.numAirJumps = W11
+        c[n++]=LDR_W(11,10,156);         // W11 = cmd.jumpvel_bits
+        c[n++]=CBZ_W(11,2);              //   0 -> leave jumpInitialVelocity
+        c[n++]=STR_W(11,9,32);           // config.jumpInitialVelocity = W11
+        int skipJ=n; c[cbzJ]=0xB4000000u | (((uint32_t)(skipJ-cbzJ)&0x7FFFFu)<<5) | 9u;   // CBZ X9 (64-bit: it is a pointer)
+        c[cbzG]=CBZ_W(11, skipJ-cbzG);
     }
     // ---- player-ctl: cmd is mmap'd; X10 = &cmd from an LDR-literal ----
     int ldr10=n++;                       // LDR X10,[PC,#cmdq] (patched)
@@ -626,11 +783,11 @@ static void apply_locomotion(uint8_t* lf, CmdBlock* cmd, bool wantJump, bool wan
     int cmdq=n;
     c[n++]=(uint32_t)((uintptr_t)cmd&0xFFFFFFFFu); c[n++]=(uint32_t)((uint64_t)(uintptr_t)cmd>>32); // .quad cmd
     c[ldr10]=LDR_XLIT(10, cmdq-ldr10);
+    if (ldrGate >= 0) c[ldrGate]=LDR_XLIT(10, cmdq-ldrGate);
     if (install_hook(lf, c, n)) {
-        LOGI("LOCOMOTION: update@0x%" PRIxPTR " hooked — unlimjump=%d fly=%d flyvel=%.1f player-ctl=armed",
-             (uintptr_t)lf, wantJump?1:0, wantFly?1:0, flyvel);
-        char d[64]; snprintf(d,sizeof d,"unlimjump=%d fly=%d flyvel=%.1f", wantJump?1:0, wantFly?1:0, flyvel);
-        feat_report("locomotion", true, d);
+        LOGI("LOCOMOTION: update@0x%" PRIxPTR " hooked — player-ctl=armed (config writes inline: unlimjump=%d fly=%d)",
+             (uintptr_t)lf, wantJump?1:0, wantFly?1:0);
+        feat_report("locomotion", true, "update hooked: pos capture + teleport/walk delta");
         feat_report("player-ctl", true, "teleport/walk/rotate (hsr.tp/walk/rot)");
     } else {
         LOGW("locomotion: install failed (left stock)");
@@ -743,7 +900,12 @@ static tmq_post_t g_tmq_post    = nullptr;
 
 static bool resolve_teleport() {
     uint8_t* tp = find_sig(kTpSig);
-    if (!tp) { LOGW("teleport: nativeTeleportToCoordinates sig not found"); feat_report("teleport", false, "nativeTeleportToCoordinates sig not found"); return false; }
+    // libshell 210 no longer contains nativeTeleportToCoordinates at all (neither the JNI name nor
+    // the "teleportToCoordinates" handler string is in the binary), so there is nothing to
+    // re-anchor there: hsr.tp / hsr.rot (teleport WITH facing yaw) are unavailable on that build.
+    // Position teleport is unaffected — the bridge `warp` drives the locomotion hook's delta.
+    if (!tp) { LOGW("teleport: nativeTeleportToCoordinates not present in this libshell (use the bridge `warp`)");
+               feat_report("teleport", false, "message teleport absent in this libshell; use `warp` (no yaw)"); return false; }
     g_shellApp_ptr = resolve_adrp_global(tp + kTpAdrpOff);     // ADRP@tp+8, LDR@tp+12
     uint8_t* bl = tp + 0x94;
     uint32_t insn = *(uint32_t*)bl;
@@ -758,8 +920,10 @@ static bool resolve_teleport() {
     feat_report("teleport", true, "hsr.tp/hsr.rot -> ShellApp msg");
     return true;
 }
+extern "C" int aio_teleport_yaw(float x, float y, float z, float yaw);   // HomeLocomotionSystem path (below)
 static void post_teleport(float x, float y, float z, float yaw) {
-    if (!g_shellApp_ptr || !g_tmq_post || !g_op_new) return;
+    if (aio_teleport_yaw(x, y, z, yaw)) return;                 // preferred on every build
+    if (!g_shellApp_ptr || !g_tmq_post || !g_op_new) return;    // ShellApp message: 206 only
     uintptr_t app = *(volatile uintptr_t*)g_shellApp_ptr;       // g_ShellApp
     if (!app) return;
     void* queue = *(void**)(app + 16);                          // *(g_ShellApp+16)
@@ -780,14 +944,47 @@ static void post_teleport(float x, float y, float z, float yaw) {
 //  FEATURE 4 — verbose logs + debug-UI globals (pattern-resolved, no fixed offset)
 // ============================================================================
 static void apply_verbose() {
+    // Pattern-resolved where the accessor still exists; otherwise the per-build table. No table
+    // entry = leave the level alone (the old fallback added a 206 offset to the lowest VrShell.apk
+    // mapping, which is not libshell's base, and poked whatever byte was there).
     uint8_t* fn = find_sig(kLogSig);
-    uint8_t* g = fn ? resolve_adrp_global(fn + kLogAdrpOff)
-                    : (uint8_t*)(g_libLo + 0x2A9D5F4);          // v206 fixed global; function was rewritten
+    uint8_t* g = fn ? resolve_adrp_global(fn + kLogAdrpOff) : nullptr;
+    if (!g) {
+        uint8_t* base = nullptr; uint8_t* far_fn = find_far();
+        const lsb::Build* bld = far_fn ? lsb::identify(far_fn, &base) : nullptr;
+        if (bld && bld->loglevel) g = base + bld->loglevel;
+    }
+    if (!g) {
+        // No global to poke on this build. The shell's own switch is the DynamicConfig key
+        // "debug.logLevel", which it reads from the system property of the same name when it
+        // starts — so set that instead. It takes effect on the NEXT shell start.
+        char cur[PROP_VALUE_MAX] = {0}; __system_property_get("debug.logLevel", cur);
+        if (!strcmp(cur, "Verbose")) { feat_report("verbose", true, "debug.logLevel=Verbose (property)"); return; }
+        int rc = __system_property_set("debug.logLevel", "Verbose");
+        LOGI("VERBOSE-LOGS: setprop debug.logLevel Verbose rc=%d (applies at the next shell start)", rc);
+        feat_report("verbose", rc == 0, rc == 0 ? "debug.logLevel=Verbose set; applies at next shell start"
+                                                 : "could not set debug.logLevel (run: setprop debug.logLevel Verbose)");
+        return;
+    }
     wr8(g, 5);                                                  // logLevel byte 3 -> 5 (unhide DEBUG)
     LOGI("VERBOSE-LOGS: logLevel global@0x%" PRIxPTR " = 5", (uintptr_t)g);
     feat_report("verbose", true, "logLevel=5 (DEBUG unhidden)");
 }
 static void apply_debugui() {
+    // Builds in the table: flip the default of the DynamicConfig<bool> "debugui.enabled" object
+    // (found from the registration code that names it). serverEnabled / connectOnStart already
+    // default to true and localPort to 9887 there, so only `enabled` needs changing.
+    {
+        uint8_t* base = nullptr; uint8_t* far_fn = find_far();
+        const lsb::Build* bld = far_fn ? lsb::identify(far_fn, &base) : nullptr;
+        if (bld && bld->dbgui_enabled) {
+            uint8_t* v = base + bld->dbgui_enabled + bld->dbgui_value_off;
+            wr8(v, 1);
+            LOGI("DEBUG-UI: debugui.enabled default @0x%" PRIxPTR " = 1 (NetImgui port 9887 unless overridden)", (uintptr_t)v);
+            feat_report("debug-UI", true, "debugui.enabled=1 (in-headset ImGui; NetImgui :9887)");
+            return;
+        }
+    }
     uint8_t* fn = find_sig(kImguiSig);
     if (!fn) { LOGW("debugui: ImGuiRenderSystem_register sig not found"); feat_report("debug-UI", false, "ImGuiRenderSystem_register sig not found"); return; }
     uint8_t* anchor = resolve_adrp_global(fn + kImguiAdrpOff);  // debugui.enabled global (0x29C59D0)
@@ -866,6 +1063,201 @@ static void* moon_pulse_thread(void*) {
 }
 
 // ============================================================================
+//  TELEPORT WITH FACING — HomeLocomotionSystem::teleport(x, y, z, yaw), via RTTI.
+//
+//  The old path replicated nativeTeleportToCoordinates (a ShellApp queue message). That JNI
+//  entry and its handler were removed in libshell 210, and its message layout had already
+//  changed once (205 -> 206). The shell's own locomotion system still has the operation as a
+//  virtual:   void HomeLocomotionSystem::teleport(float x, float y, float z, float yawRad)
+//  It checks that the environment is active and supports locomotion, enables translation and
+//  rotation on the player's TeleportComponent and fills in position + a yaw quaternion — the
+//  same thing the message handler ended up doing.
+//
+//  Nothing here is a fixed address. libshell keeps RTTI, so at runtime:
+//    typeinfo name "20HomeLocomotionSystem" -> typeinfo -> vtable (offset-to-top 0)
+//    slot 7  = the system's per-frame update (every System overrides slot 7; the dumper hooks
+//              SkeletonSystem's the same way). Hooked to capture `this` and to run a queued
+//              teleport on the shell's own thread.
+//    slot 37 = teleport on 206 and 210. The slot is CONFIRMED by content (the function takes
+//              yaw in S3 and halves it: FMOV S8,S3 ... FMOV S0,#0.5) and searched for among
+//              the neighbouring slots if a future build shifts the table.
+// ============================================================================
+typedef void (*hls_tp_t)(void* self, float x, float y, float z, float yaw);
+static uint64_t          g_hls_vt    = 0;        // address the objects carry in their first word
+static hls_tp_t          g_hls_tp    = nullptr;
+static volatile uint64_t g_hls_this  = 0;
+static volatile uint32_t g_hls_ticks = 0;
+static struct { volatile int pending; volatile float x, y, z, yaw; } g_tpq;
+
+extern "C" __attribute__((used))
+void aio_hls_cb(uint64_t self, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {
+    if (!self || *(volatile uint64_t*)self != g_hls_vt) return;      // slot 7 may be shared with a sibling system
+    g_hls_this = self; g_hls_ticks++;
+    if (g_tpq.pending && g_hls_tp) {
+        g_tpq.pending = 0;
+        g_hls_tp((void*)self, g_tpq.x, g_tpq.y, g_tpq.z, g_tpq.yaw);
+    }
+}
+// Queue a teleport for the next locomotion-system update. 0 = the system is not resolved or
+// has not ticked yet (no environment up), so the caller can fall back or report it.
+extern "C" int aio_teleport_yaw(float x, float y, float z, float yaw) {
+    if (!g_hls_tp || !g_hls_ticks) return 0;
+    g_tpq.x = x; g_tpq.y = y; g_tpq.z = z; g_tpq.yaw = yaw; g_tpq.pending = 1;
+    return 1;
+}
+
+static bool hls_looks_like_teleport(const uint8_t* fn) {
+    bool half = false, yaw = false;
+    for (int i = 0; i < 64; ++i) {
+        uint32_t w = *(const uint32_t*)(fn + i * 4);
+        if (w == 0x1E2C1000u) half = true;                           // FMOV S0,#0.5
+        if (w == 0x1E204068u) yaw = true;                            // FMOV S8,S3
+        if (w == 0xD65F03C0u && i > 8 && !(half && yaw)) break;      // first RET without both -> not it
+    }
+    return half && yaw;
+}
+
+static bool resolve_hls() {
+    uint8_t* base = nullptr; uint8_t* far_fn = find_far();
+    // The load bias: from the table when the build is known, otherwise the ELF header found by
+    // walking back page by page from the anchor (the first PT_LOAD is one contiguous mapping).
+    if (!far_fn) return false;
+    if (!lsb::identify(far_fn, &base)) {
+        uintptr_t p = (uintptr_t)far_fn & ~(uintptr_t)0xFFF; uint8_t m[4];
+        for (int i = 0; i < 0x4000 && !base; ++i, p -= 0x1000) {
+            if (!lsb::safe_rd(p, m, 4)) break;
+            if (!memcmp(m, "\x7f" "ELF", 4)) base = (uint8_t*)p;
+        }
+        if (!base) return false;
+    }
+    const Elf64_Ehdr* eh = (const Elf64_Ehdr*)base;
+    const Elf64_Phdr* ph = (const Elf64_Phdr*)(base + eh->e_phoff);
+    uint8_t *xLo = nullptr, *xHi = nullptr; struct { uint8_t* lo; uint8_t* hi; } rw[4]; int nrw = 0;
+    for (int i = 0; i < eh->e_phnum; ++i) {
+        if (ph[i].p_type != PT_LOAD) continue;
+        uint8_t* lo = base + ph[i].p_vaddr; uint8_t* hi = lo + ph[i].p_filesz;
+        if (ph[i].p_flags & PF_X) { xLo = lo; xHi = hi; }
+        else if (nrw < 4) { rw[nrw].lo = lo; rw[nrw].hi = hi; nrw++; }
+    }
+    if (!xLo || !nrw) return false;
+    static const char kName[] = "\0" "20HomeLocomotionSystem";      // leading NUL: not a suffix of a longer name
+    const uint8_t* nm = (const uint8_t*)memmem(xLo, (size_t)(xHi - xLo), kName, sizeof kName);
+    if (!nm) { feat_report("teleport", false, "HomeLocomotionSystem RTTI name not found"); return false; }
+    uint64_t name = (uint64_t)(nm + 1);
+    auto in_x = [&](uint64_t v) { return v >= (uint64_t)xLo && v < (uint64_t)xHi && (v & 3) == 0; };
+    for (int s = 0; s < nrw && !g_hls_vt; ++s)
+        for (uint64_t* q = (uint64_t*)rw[s].lo + 1; q + 1 <= (uint64_t*)rw[s].hi && !g_hls_vt; ++q) {
+            if (*q != name) continue;
+            uint64_t ti = (uint64_t)(q - 1);                          // typeinfo = { vptr, name, ... }
+            for (int t = 0; t < nrw && !g_hls_vt; ++t)
+                for (uint64_t* v = (uint64_t*)rw[t].lo + 1; v + 48 <= (uint64_t*)rw[t].hi; ++v) {
+                    if (*v != ti || v[-1] != 0) continue;             // vtable = { offset-to-top 0, typeinfo, slots... }
+                    if (!in_x(v[1]) || !in_x(v[1 + 7])) continue;
+                    g_hls_vt = (uint64_t)(v + 1); break;
+                }
+        }
+    if (!g_hls_vt) { feat_report("teleport", false, "HomeLocomotionSystem vtable not found"); return false; }
+    const uint64_t* vt = (const uint64_t*)g_hls_vt;
+    int slot = -1;
+    static const int order[] = { 37, 36, 38, 35, 39, 34, 40, 33, 41, 32, 42 };
+    for (int cand : order) if (in_x(vt[cand]) && hls_looks_like_teleport((const uint8_t*)vt[cand])) { slot = cand; break; }
+    if (slot < 0) { feat_report("teleport", false, "HomeLocomotionSystem::teleport slot not recognised"); return false; }
+    uint8_t* upd = (uint8_t*)vt[7];
+    const uint32_t* u = (const uint32_t*)upd;
+    if (u[0] != 0x58000050u) {
+        if (hu::is_pcrel(u[0]) || hu::is_pcrel(u[1]) || hu::is_pcrel(u[2]) || hu::is_pcrel(u[3]) ||
+            !hu::install_entry_hook(upd, (void*)aio_hls_cb)) {
+            feat_report("teleport", false, "HomeLocomotionSystem update (slot 7) not hookable"); return false; }
+    }
+    g_hls_tp = (hls_tp_t)vt[slot];
+    LOGI("teleport: HomeLocomotionSystem vtable@0x%" PRIx64 " update@%p teleport=slot %d @%p",
+         g_hls_vt, (void*)upd, slot, (void*)g_hls_tp);
+    char d[96]; snprintf(d, sizeof d, "HomeLocomotionSystem::teleport (slot %d) x y z yaw", slot);
+    feat_report("teleport", true, d);
+    return true;
+}
+
+// ============================================================================
+//  UNLIMITED JUMP / FLY — the locomotion config writes, validated.
+//  config = *(a2+400) is captured each frame by the loco trampoline (cmd.cfg_addr).
+//  jumpInitialVelocity = config+32 (float), forgiveness timer = +36 (float), numAirJumps =
+//  config+44 (u32) — same on 206 and 210 (210 reads +0x24/+0x2C in a helper the update
+//  calls with the config in X3). The trampoline stores them every frame; this gate makes
+//  that conditional on the live values having been read back and found plausible once.
+// ============================================================================
+//  This function NEVER writes the config. It only decides whether the trampoline may
+//  (cmd.cfg_ok): the pointer it sees was captured by an earlier frame and may already be
+//  stale, so it is read through process_vm_readv, and only while the loco update is
+//  ticking (the tick advanced since the previous look and again across the read).
+static int g_cfg_state = 0;                       // 0 unverified, 1 ok, -1 rejected
+static float    g_stock_jumpvel = 0.f;            // the game's own values, read before the first write,
+static uint32_t g_stock_airjumps = 0;             // so "off"/"default" can put them back
+static void apply_jump_cfg(CmdBlock* cmd, bool wantJump, bool wantFly, float flyvel) {
+    static uint32_t lastTick = 0;
+    if (g_cfg_state != 0) return;
+    uint32_t t0 = cmd->tick; bool live = t0 != lastTick; lastTick = t0;
+    uint64_t cfg = cmd->cfg_addr; if (!cfg || !live) return;
+    float jiv = 0.f, forgive = 0.f; uint32_t naj = 0;
+    if (!lsb::safe_rd(cfg + 32, &jiv, 4) || !lsb::safe_rd(cfg + 36, &forgive, 4) || !lsb::safe_rd(cfg + 44, &naj, 4)) return;
+    if (cmd->cfg_addr != cfg) return;                                   // changed under us: look again next time
+    char d[96]; snprintf(d, sizeof d, "jumpInitVel=%.2f forgiveness=%.2f numAirJumps=%u", jiv, forgive, naj);
+    if (!(jiv > 0.2f && jiv < 500.0f) || !(forgive >= 0.0f && forgive < 30.0f) || naj > 64u) {
+        g_cfg_state = -1;
+        LOGW("unlimited-jump: config %s does not look like the locomotion config — NOT writing", d);
+        feat_report("unlimited-jump", false, d); return;
+    }
+    g_stock_jumpvel = jiv; g_stock_airjumps = naj;
+    g_cfg_state = 1; cmd->cfg_ok = 1u;
+    LOGI("unlimited-jump: validated %s (unlimjump=%d fly=%d flyvel=%.1f) — per-frame writes enabled", d, wantJump?1:0, wantFly?1:0, flyvel);
+    feat_report("unlimited-jump", true, d);
+}
+
+// ============================================================================
+//  LIVE SETTINGS — one place the bridge (`set <name> <value>` / `get`) and therefore the
+//  module's control-panel app change things while the shell runs. Each setting is applied to
+//  the command block immediately and mirrored to persist.hsr.<name>, which is what the worker
+//  reads on the next shell start, so a choice made in the panel survives restarts and reboots.
+// ============================================================================
+static void persist_setting(const char* name, const char* val) {
+    char k[96]; snprintf(k, sizeof k, "persist.hsr.%s", name);
+    __system_property_set(k, val);
+}
+extern "C" int aio_set(const char* name, float v) {
+    CmdBlock* cmd = g_moon_cmd; if (!cmd || !name) return 0;
+    char val[32]; snprintf(val, sizeof val, "%g", (double)v);
+    if (!strcmp(name, "jumpvel")) {            // jump strength in m/s; 0 = the game's own
+        float j = v > 0.f ? v : g_stock_jumpvel; uint32_t b = 0; if (j > 0.f) memcpy(&b, &j, 4);
+        cmd->jumpvel_bits = b; persist_setting("jumpvel", val); persist_setting("fly", "0"); return 1; }
+    // Air jumps: "unlimited" wins while it is on; otherwise the explicit count if one was given,
+    // otherwise the game's own. The two can arrive in either order (saved settings are replayed
+    // unordered at shell start), so both are remembered and the result is recomputed each time.
+    static bool unlim = cmd->naj_p1 >= 10000u; static int explicitJumps = -1;
+    if (!strcmp(name, "unlimjump") || !strcmp(name, "airjumps")) {
+        if (name[0] == 'u') { unlim = v != 0.f; persist_setting("unlimjump", unlim ? "1" : "0"); }
+        else explicitJumps = v < 0.f ? -1 : (int)v;
+        cmd->naj_p1 = unlim ? 10000u : (uint32_t)(explicitJumps >= 0 ? explicitJumps : (int)g_stock_airjumps) + 1u;
+        return 1; }
+    if (!strcmp(name, "moonjump"))  { cmd->moon_on = v != 0.f ? 1u : 0u; persist_setting("moonjump", v != 0.f ? "1" : "0"); return 1; }
+    if (!strcmp(name, "moonrise"))  { cmd->moon_rise = v; persist_setting("moonrise", val); return 1; }
+    if (!strcmp(name, "nogravity")) { cmd->nogravity = v != 0.f ? 1u : 0u; __system_property_set("hsr.nogravity", v != 0.f ? "1" : "0"); return 1; }
+    // No ranges are enforced here: the control panel is meant to accept whatever is typed. Only
+    // values that cannot mean anything are refused (a negative angle, a non-positive far plane).
+    if (!strcmp(name, "slopelimit")) { if (v < 0.f) return 0; cmd->slope_deg = v; persist_setting("slopelimit", val); return 1; }
+    if (!strcmp(name, "farclip"))   { if (!(v > 0.f)) return 0; memcpy(&g_far_bits, &v, 4); persist_setting("farclip", val); return 1; }
+    return 0;
+}
+extern "C" int aio_get_json(char* out, int cap) {
+    CmdBlock* cmd = g_moon_cmd; if (!cmd) return snprintf(out, (size_t)cap, "{\"ready\":false}\n");
+    float jv = 0.f, far = 0.f; uint32_t jb = cmd->jumpvel_bits; memcpy(&jv, &jb, 4); memcpy(&far, &g_far_bits, 4);
+    uint32_t np = cmd->naj_p1;
+    return snprintf(out, (size_t)cap,
+        "{\"ready\":true,\"jumpvel\":%g,\"stock_jumpvel\":%g,\"unlimjump\":%d,\"airjumps\":%d,\"stock_airjumps\":%u,"
+        "\"moonjump\":%u,\"moonrise\":%g,\"nogravity\":%u,\"slopelimit\":%g,\"farclip\":%g,\"cfg_ok\":%u,\"loco_tick\":%u}\n",
+        (double)jv, (double)g_stock_jumpvel, np >= 10000u ? 1 : 0, np ? (int)np - 1 : -1, g_stock_airjumps,
+        cmd->moon_on, (double)cmd->moon_rise, cmd->nogravity, (double)cmd->slope_deg, (double)far, cmd->cfg_ok, cmd->tick);
+}
+
+// ============================================================================
 //  Worker — runs in com.oculus.vrshell after specialize.
 // ============================================================================
 static void* worker(void*) {
@@ -875,7 +1267,7 @@ static void* worker(void*) {
     bool wantFly  = prop_on("fly", false);
     float flyvel  = prop_f("flyvel", 8.0f, 0.1f, 200.0f);
     bool wantFar  = prop_on("farclip_on", true);      // FEATURE 1: ON by default
-    float farVal  = prop_f("farclip", 150000.0f, 1000.0f, 1.0e9f);
+    float farVal  = prop_f("farclip", 150000.0f, 0.0f, 3.0e38f);   // no upper limit: the panel accepts any value
     bool wantCP   = prop_on("crashproof", true);      // FEATURE 5: ON by default
 
     // command block for player-ctl (independent mmap page — never module memory)
@@ -884,7 +1276,7 @@ static void* worker(void*) {
     if (cmd == MAP_FAILED) cmd = nullptr; else memset((void*)cmd, 0, sizeof *cmd);
     (void)moon_pulse_thread; (void)g_moon_cmd;   // superseded by apply_ccmove (real motion-point hook)
     if (cmd) { cmd->moon_on = prop_on("moonjump", true) ? 1u : 0u;             // MOONJUMP on by default
-               cmd->moon_rise = prop_f("moonrise", 0.050f, 0.0f, 10.0f);        // per-frame vertical lift (user-tuned natural climb; hsr.moonrise to adjust)
+               cmd->moon_rise = prop_f("moonrise", 0.050f, -3.0e38f, 3.0e38f);       // per-frame vertical lift (user-tuned natural climb; hsr.moonrise to adjust)
                cmd->moon_hold = (uint32_t)prop_f("moonhold", 8.0f, 0.0f, 600.0f); // tap-window frames before fly kicks in
                // NO-GRAVITY always starts OFF (gravity ON) on every vrshell launch / env switch. The editor
                // "No gravity" toggle sets hsr.nogravity=1, a NON-persist system prop that SURVIVES vrshell
@@ -892,10 +1284,24 @@ static void* worker(void*) {
                // ("switch env, no gravity on restart, should have gravity"). Force it off + CLEAR the sticky
                // prop at startup so no-gravity is a live per-session toggle, never a carried-over default.
                cmd->nogravity = 0u; __system_property_set("hsr.nogravity", "0");
+               // Jump tuning (live via the control panel / bridge `set`): air jumps and jump strength.
+               //   hsr.unlimjump 1  -> 9999 air jumps        hsr.jumpvel <m/s> -> jump strength (0 = game default)
+               //   hsr.fly 1 (legacy) means "jump strength = hsr.flyvel" when hsr.jumpvel is not set.
+               { float jv = prop_f("jumpvel", 0.0f, -1.0f, 3.0e38f);
+                 if (jv <= 0.0f && wantFly) jv = flyvel;
+                 uint32_t jb = 0; if (jv > 0.0f) memcpy(&jb, &jv, 4);
+                 cmd->jumpvel_bits = jb; cmd->naj_p1 = wantJump ? 10000u : 0u; }
                g_moon_cmd = cmd; }                                              // expose to the ctl-server accessors (rendertrace TU)
 
     bool doneFar = !wantFar, doneLoco = false, doneCP = !wantCP || g_cp_done;   // g_cp_done if hooked synchronously in postAppSpecialize
-    for (int i = 0; i < 24000 && (!doneFar || !doneLoco || !doneCP); ++i) {
+    // MOONJUMP (apply_ccmove) + raw jump-button capture (apply_hpi) SELF-LOCATE via their own
+    // byte-exact signatures (kMoveSig / kHpiSig) — they take the loco fn as a param but ignore it
+    // (`(void)loco;`). They USED to be nested inside the find_loco() block, so when the LOCOMOTION
+    // signature drifts on a new VrShell build (v207: kLocoSig no longer matches) find_loco() returns
+    // null and moonjump/fly silently never armed — even though kMoveSig/kHpiSig were still present and
+    // unique. Install them INDEPENDENTLY of the loco gate so hold-jump-to-fly survives loco-sig drift.
+    bool doneMove = !cmd, doneHpi = !cmd;   // both drive off the cmd block; if mmap failed, don't arm
+    for (int i = 0; i < 24000 && (!doneFar || !doneLoco || !doneCP || !doneMove || !doneHpi); ++i) {
         // FEATURE 5 first: the asset-init dispatch exists from process start; hook it
         // BEFORE the env's HSR:Async loads assets so the bad-mesh throw is caught.
         if (!doneCP)   { uint8_t* af = find_init_asset(); if (af) {
@@ -903,21 +1309,28 @@ static void* worker(void*) {
             else { capture_lib_range(); apply_crashproof(af); }
             doneCP = true; } }
         if (!doneFar)  { uint8_t* fn = find_far();  if (fn) { apply_farclip(fn, farVal);
-            if (prop_on("nonav", true)) apply_nonav(fn - 0xE43A80);   // suppress the Navigator menu auto-open (hsr.nonav=0 to allow it) — live v206 anchor
+            if (prop_on("nonav", true)) apply_nonav(fn);              // suppress the Navigator menu auto-open (hsr.nonav=0 to allow it)
             doneFar = true; } }
+        // MOONJUMP / FLY / NO-GRAVITY — self-locating (kMoveSig), independent of the loco fn.
+        if (!doneMove) { if (find_move()) { apply_ccmove(nullptr, cmd);
+                                            cmd->slope_deg = prop_f("slopelimit", 89.0f, -1.0f, 3.0e38f);   // 0 = stock
+                                            apply_slope(cmd); doneMove = true; } }
+        // RAW jump-button capture for the hold-to-fly gate (kHpiSig) — self-locating, independent.
+        if (!doneHpi)  { if (find_hpi())  { apply_hpi(nullptr, cmd);   doneHpi = true; } }
         if (!doneLoco) { uint8_t* lf = find_loco(); if (lf) {
             if (*(volatile uint32_t*)lf == 0x58000050u) LOGW("loco already hooked — skipping");
-            else if (cmd)                             { apply_locomotion(lf, cmd, wantJump, wantFly, flyvel);
-                                                        apply_ccmove(lf, cmd); apply_hpi(lf, cmd); }   // motion hook + raw input capture
+            else if (cmd)                             { apply_locomotion(lf, cmd, wantJump, wantFly, flyvel); }   // numAirJumps/fly (gated on cmd.cfg_ok, see apply_jump_cfg) + walk/teleport-delta/pos capture
             else                                        LOGW("loco: cmd mmap failed — skipping");
             doneLoco = true; } }
-        if (doneFar && doneLoco && doneCP) break;
+        if (doneFar && doneLoco && doneCP && doneMove && doneHpi) break;
         usleep(50 * 1000);
         if (i == 400) LOGI("waiting for VrShell render/locomotion code (env not up yet)…");
     }
     if (!doneFar)  LOGW("far-clip site not found in ~20min — left stock");
     if (!doneLoco) LOGW("locomotion site not found in ~20min — left stock");
     if (!doneCP)   LOGW("crashproof site not found in ~20min — left stock");
+    if (!doneMove) LOGW("moonjump move() site not found — hold-to-fly unavailable");
+    if (!doneHpi)  LOGW("HsrPlayerInput capture site not found — jump-button gate unavailable");
 
     // FEATURE 4 — debug-UI + verbose are BLIND WRITES to globals at struct offsets taken
     // from the V205.2 IDB. We PROVED this device build differs from that IDB (the ShellConfig
@@ -933,10 +1346,12 @@ static void* worker(void*) {
 
     // FEATURE 3 — resolve the teleport plumbing and serve player-ctl prop commands.
     // resolve_teleport also gives us &g_ShellApp, which force_unlock_menu() reuses.
-    bool tpOk = resolve_teleport();
+    bool tpOk = resolve_teleport();          // 206: ShellApp message path (reports "teleport" itself)
+    if (resolve_hls()) tpOk = true;          // every build: HomeLocomotionSystem::teleport (overrides the report)
     char buf[PROP_VALUE_MAX]; int li=0; float wtgt[3]={0,0,0}; bool wact=false;
     for (;;) {
         if (!cmd) { usleep(500*1000); continue; }   // no command block -> nothing to drive
+        apply_jump_cfg(cmd, wantJump, wantFly, flyvel);
         if (tpOk) {
             buf[0]=0; if (__system_property_get("hsr.tp", buf)>0 && buf[0]) {
                 float x,y,z,yaw=0.f;
@@ -961,6 +1376,7 @@ static void* worker(void*) {
         buf[0]=0; if (__system_property_get("hsr.moonrise", buf)>0 && buf[0]) { float r; if (sscanf(buf,"%f",&r)==1) cmd->moon_rise=r; }
         buf[0]=0; if (__system_property_get("hsr.moonhold", buf)>0 && buf[0]) { int h; if (sscanf(buf,"%d",&h)==1 && h>0) cmd->moon_hold=(uint32_t)h; }
         buf[0]=0; if (__system_property_get("hsr.moonjump", buf)>0 && buf[0]) cmd->moon_on = (buf[0]=='0')?0u:1u;
+        buf[0]=0; if (__system_property_get("hsr.slopelimit", buf)>0 && buf[0]) { float d; if (sscanf(buf,"%f",&d)==1 && d>=0.f) cmd->slope_deg=d; }   // live: walkable slope limit (0 = stock)
         buf[0]=0; if (__system_property_get("hsr.nogravity", buf)>0 && buf[0]) cmd->nogravity = (buf[0]=='0')?0u:1u;   // MCP/UI no-gravity toggle
         // walk = accumulate a virtual target from the start pos + delta, teleport ~2.5 Hz (throttled)
         if (tpOk && cmd->walk_on && cmd->tick>0) {

@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.xastroboy.vrshellaio"
+    android:versionCode="2"
+    android:versionName="2.0">
+
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34" />
+
+    <!-- extractNativeLibs=false: libvrshell_aio.so is loaded straight out of this apk
+         (stored + page-aligned), so nothing is unpacked or mounted anywhere. -->
+    <application
+        android:label="VrShell AIO"
+        android:icon="@mipmap/ic_launcher"
+        android:hasCode="true"
+        android:extractNativeLibs="false">
+
+        <activity
+            android:name=".Panel"
+            android:label="VrShell AIO"
+            android:exported="true"
+            android:screenOrientation="landscape"
+            android:resizeableActivity="true"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <meta-data android:name="xposedmodule" android:value="true" />
+        <meta-data android:name="xposedminversion" android:value="93" />
+        <!-- The panel's SharedPreferences are readable from the hooked process (XSharedPreferences). -->
+        <meta-data android:name="xposedsharedprefs" android:value="true" />
+        <meta-data android:name="xposeddescription"
+            android:value="Patches libshell.so in memory inside com.oculus.vrshell: far-clip, moonjump / fly, no-gravity, unlimited jump, teleport, crashproof asset init, no auto-menu, world-time, and the 127.0.0.1:27042 control bridge. Stock VrShell.apk is not modified, re-signed or mounted. Also keeps the SystemUX dock working. Scope: com.oculus.vrshell, com.oculus.systemux." />
+    </application>
+</manifest>

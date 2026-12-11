@@ -59,6 +59,7 @@
 #include <android/log.h>
 
 #include "zygisk.hpp"
+#include "builds.h"                   // per-build libshell anchors (lsb::)
 
 #define LOG_TAG "HSR-RT"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  LOG_TAG, __VA_ARGS__)
@@ -72,15 +73,11 @@ extern "C" void aio_feat_report(const char* name, bool ok, const char* detail);
 // ── libshell V205 offsets (IDA-confirmed, port 13338 DB) ────────────────────
 //  We anchor on fn__EFA9D0 by signature (identical bytes to V79's far-clip fn,
 //  re-confirmed on the V205 DB), then everything else is base-relative.
-static const uint8_t kPrologue[16] = { 0xff,0x83,0x01,0xd1, 0xfd,0x7b,0x04,0xa9, 0xf4,0x4f,0x05,0xa9, 0xfd,0x03,0x01,0x91 };
-static const uint8_t kSig[16]      = { 0x08,0xcc,0x40,0xb9, 0x09,0x5c,0x40,0xf9, 0x08,0x79,0x1f,0x12, 0x08,0xcc,0x00,0xb9 };
-static const int     kSigOff       = 0x1C;
-static const uintptr_t OFF_EFA9D0          = 0xE43A80;   // far-clip anchor — live v206 APK
-static const uintptr_t OFF_LOGLEVEL_N3     = 0x2A9D5F4;  // global default log level (byte) — v206 (was 0x29EB9EC)
-static const uintptr_t OFF_LOGLEVEL_FLAG   = 0x2A9D5F5;  // "use per-channel config" flag (byte) — v206 (was 0x29EB9ED)
-static const uintptr_t OFF_CULLJOB         = 0xEA13A0;   // RenderableCullJob — live v206 APK
-static const uintptr_t OFF_SKEL_VF7        = 0x15A4300;  // SkeletonSystem_vf7 — live v206 APK
-static const uintptr_t OFF_SLIDELOCO       = 0xEDAC30;   // SlideLocomotionController::update vf2 — live v206 APK
+//  The anchor function is located by the AIO TU's signature scan (aio_find_far_anchor); every
+//  other address comes from the per-build table in common/builds.h, selected by that anchor.
+//  g_bld stays null on a build that is not in the table — then nothing base-relative is used.
+static const lsb::Build* g_bld = nullptr;
+extern "C" uint8_t* aio_find_far_anchor();
 static const int       LOCO_POS_OFF        = 144;        // a3+144 = live player position (IDA/player-ctl note)
 // ⛔ 1625F74/AC0958 are the MHE HzAnimSystem (shell panels/hands) — NOT the path our HSR-RenderGraph env
 //    uses (both came back calls=0 / all-rejected). The env's skinned meshes bind sbSkinningMatrices via the
@@ -90,13 +87,10 @@ static const int       LOCO_POS_OFF        = 144;        // a3+144 = live player
 // RELIABLE skeleton anchor: AnimationPlayback__210FA48(x0=skeleton, x1=jointName, x2=out) — decompiled,
 // it reads the POSED joint matrix from skeleton+72 (resultModelMatrices_ start)/+80 (end), 64B ea,
 // translation @+48. Hooking it captures the skeleton ptr -> read ALL posed joints = the env's live pose.
-static const uintptr_t OFF_HZANIM_210FA48  = 0x219A95C;   // AnimationPlayback pose — live v206 APK
 // Game teleport message (player.cpp / nativeTeleportToCoordinates @0xFBDB54): resolve g_ShellApp, operator-new
 // a 128B msg {x@0,y@4,z@8,yaw@12,type=35@120}, post to *(g_ShellApp+16) via TypedMessageQueue kind=98. This is
 // the game's OWN teleport (respects collision, sets FACING yaw) — the proven way to ROTATE the player on device.
-static const uintptr_t OFF_G_SHELLAPP      = 0x2A2A030;  // g_ShellApp global — v206 (was 0x2981030)
-static const uintptr_t OFF_OP_NEW          = 0x286F4C0;  // operator new PLT — live v206 APK
-static const uintptr_t OFF_TMQ_POST        = 0xCC43E8;   // TypedMessageQueue post — live v206 APK
+// (g_ShellApp / operator new / TypedMessageQueue post: builds.h, per build.)
 
 static uint8_t* g_base = nullptr;
 
@@ -106,6 +100,9 @@ extern "C" void aio_set_nogravity(int on);
 extern "C" int  aio_get_nogravity();
 extern "C" int  aio_get_curpos(float out[3]);
 extern "C" int  aio_set_tp(float x, float y, float z);   // robust loco-delta teleport (arbitrary xyz, no validation/fall)
+extern "C" int  aio_teleport_yaw(float x, float y, float z, float yaw);   // game teleport WITH facing; 0 = not available yet
+extern "C" int  aio_set(const char* name, float v);       // live setting (applies now + persists)
+extern "C" int  aio_get_json(char* out, int cap);         // current live settings as one JSON line
 
 // ── runtime world snapshot (stashed by the hooks so the MCP control server can
 //    inspect/dump the live cull world on demand, between frames) ──────────────
@@ -161,31 +158,9 @@ static long safe_write(uint64_t addr, const void* in, size_t len) {
     return process_vm_writev(getpid(), &lo, 1, &ro, 1, 0);
 }
 
-// ── /proc/self/maps signature scan for the embedded libshell anchor ─────────
-static uint8_t* find_anchor() {
-    FILE* f = fopen("/proc/self/maps", "re");
-    if (!f) return nullptr;
-    char line[1024]; uint8_t* hit = nullptr;
-    while (fgets(line, sizeof line, f) && !hit) {
-        if (!strstr(line, "VrShell.apk") && !strstr(line, "libshell")) continue;
-        uintptr_t lo = 0, hi = 0; char perms[8] = {0};
-        if (sscanf(line, "%" SCNxPTR "-%" SCNxPTR " %7s", &lo, &hi, perms) != 3 || hi <= lo || perms[2] != 'x') continue;
-        mprotect((void*)lo, (size_t)(hi - lo), PROT_READ | PROT_EXEC);
-        uint8_t* p = (uint8_t*)lo; uint8_t* end = (uint8_t*)hi - sizeof kSig;
-        for (; p <= end; ++p) {
-            if (memcmp(p, kSig, sizeof kSig) != 0) continue;
-            uint8_t* fn = p - kSigOff;
-            // Accept EITHER the original prologue OR the AIO far-clip jump-stub: in the merged
-            // build the orchestrator installs the far-clip hook at fn__EFA9D0 FIRST, overwriting
-            // its prologue with 0x58000050 (LDR X16,[PC,#8]). Without this, rendertrace loops
-            // forever "scanning for anchor" and the control server / dumper never come up.
-            if (fn >= (uint8_t*)lo &&
-                (memcmp(fn, kPrologue, sizeof kPrologue) == 0 || *(uint32_t*)fn == 0x58000050u)) { hit = fn; break; }
-        }
-    }
-    fclose(f);
-    return hit;
-}
+// ── the embedded libshell anchor: one signature, owned by the AIO TU. It matches the
+//    function whether or not the far-clip hook has already replaced its first 16 bytes. ──
+static uint8_t* find_anchor() { return aio_find_far_anchor(); }
 
 // ── prop helpers (hsr.<name> | persist.hsr.<name>) ──────────────────────────
 static bool prop_on(const char* name, bool dflt) {
@@ -448,8 +423,7 @@ static volatile long     g_pin_ret     = 0;      // HandlePinAppAtWall return
 static volatile int      g_pin_nlocs   = -1;     // wall-locator vector count (ctrl+240..248, 60B stride); -1=not read
 static volatile int      g_pin_ranks[16] = {0};  // the ranks present in the wall-locator vector
 static volatile int      g_pin_nranks  = 0;
-static const uintptr_t   OFF_PREPIN    = 0x106548C;  // AllocentricLaunchController::PrePinDefaultApps — live v206 APK
-static const uintptr_t   OFF_PINATWALL = 0x1067584;  // AllocentricLaunchController::HandlePinAppAtWall — live v206 APK
+// (PrePinDefaultApps / HandlePinAppAtWall addresses: builds.h, per build.)
 
 // PrePinDefaultApps(a1=controller): capture the controller. Runs at env load on the shell thread.
 extern "C" __attribute__((used))
@@ -472,6 +446,8 @@ void hsr_rt_loco(uint64_t a1, uint64_t /*a2*/, uint64_t a3, uint64_t /*a4*/, uin
 // map + the app-launch path, so it MUST run on the shell's own thread — a per-frame render/sim hook, not the socket.
 static void pin_tick() {
     if (!(g_pin_pending && g_alc_ctrl && g_base)) return;
+    uint8_t* pinFn = g_bld ? lsb::site(g_base, g_bld->pinwall) : nullptr;
+    if (!pinFn) { g_pin_pending = 0; g_pin_ret = -1; g_pin_done = 1; return; }   // not available on this build
     // DIAGNOSE the wall-locator vector (ctrl+240=begin, +248=end, 60B stride, rank at +4): if there's no locator
     // for this rank HandlePinAppAtWall silently no-ops, which is exactly the "I don't see it pinned" symptom.
     uint64_t vb = *(volatile uint64_t*)(g_alc_ctrl + 240), ve = *(volatile uint64_t*)(g_alc_ctrl + 248);
@@ -479,7 +455,7 @@ static void pin_tick() {
     g_pin_nlocs = nl; g_pin_nranks = 0;
     for (int i = 0; i < nl && i < 16; ++i) g_pin_ranks[g_pin_nranks++] = *(volatile int*)(vb + (uint64_t)i*60 + 4);
     std::string comp(g_pin_app);
-    g_pin_ret = ((PinAppFn)(g_base + OFF_PINATWALL))((void*)g_alc_ctrl, &comp, g_pin_rank);
+    g_pin_ret = ((PinAppFn)pinFn)((void*)g_alc_ctrl, &comp, g_pin_rank);
     g_pin_pending = 0; g_pin_done = 1;
 }
 
@@ -498,12 +474,14 @@ static volatile int      g_world_setphase   = 0;            // 1 = pin every lay
 extern "C" void hsr_rt_anim(uint64_t a1, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {
     if (!(a1 > 0x1000000000ULL && a1 < 0x800000000000ULL)) return;
     if (g_anim_enable) *(volatile uint32_t*)(a1 + 20) = g_anim_speed_bits;   // world speed/freeze (integer store: no s0 clobber)
-    if (g_world_setphase) {   // EXACT desktop-timeline sync: pin every layer's state-0 phase to the desktop slider position
-        uint64_t lb = *(volatile uint64_t*)(a1 + 384), le = *(volatile uint64_t*)(a1 + 392);   // HzAnimPlayback layers vec (320B ea)
-        if (lb > 0x1000000000ULL && lb < 0x800000000000ULL && le > lb && (le - lb) <= 320*48) {
-            for (uint64_t L = lb; L + 152 <= le && L < lb + 320*48; L += 320) {
-                uint32_t cur = *(volatile uint32_t*)(L + 148);            // HzAnimLayer state-0 normalized phase
-                if (cur <= 0x3F800000u) *(volatile uint32_t*)(L + 148) = g_world_phase_bits;   // overwrite ONLY plausible 0..1 floats (bit compare = no FP)
+    int lay = g_bld ? g_bld->hz_layers_off : 0;   // layers vector offset is per build (384 on 206; unverified on 210 -> skipped)
+    if (g_world_setphase && lay) {   // EXACT desktop-timeline sync: pin every layer's state-0 phase to the desktop slider position
+        uint64_t lb = *(volatile uint64_t*)(a1 + (uint64_t)lay), le = *(volatile uint64_t*)(a1 + (uint64_t)lay + 8);   // HzAnimPlayback layers vec (320B ea)
+        uint64_t st = (uint64_t)g_bld->hz_layer_stride, ph = (uint64_t)g_bld->hz_phase_off;   // per build: 320/148 on 206, 0x168/0x8C on 210
+        if (st && lb > 0x1000000000ULL && lb < 0x800000000000ULL && le > lb && (le - lb) <= st*48 && (le - lb) % st == 0) {
+            for (uint64_t L = lb; L + st <= le; L += st) {
+                uint32_t cur = *(volatile uint32_t*)(L + ph);             // HzAnimLayer state-0 normalized phase
+                if (cur <= 0x3F800000u) *(volatile uint32_t*)(L + ph) = g_world_phase_bits;   // overwrite ONLY plausible 0..1 floats (bit compare = no FP)
             }
         }
     }
@@ -644,19 +622,30 @@ static bool install_gtime_store_hook(uint8_t* fn, void* thunk) {
     size_t PG = (size_t)sysconf(_SC_PAGESIZE);
     void* tramp = mmap(nullptr, PG, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
     if (tramp == MAP_FAILED) return false;
-    uintptr_t cont1 = (uintptr_t)fn + 16;          // 0xDE987C (fall-through, X0!=0)
-    uintptr_t cont2 = (uintptr_t)fn + 0x28;
+    // The four instructions at the site are the same on every build apart from the registers
+    // the compiler picked and where the CBZ goes:
+    //      STR S0,[Xb,#0x254] ; LDR X0,[Xc] ; CBZ X0,<skip> ; LDR X8,[X0]
+    // (206: Xb=X28 Xc=X23 skip=+0x28; 210: Xb=X21 Xc=X22 skip=+0x940). They are read from the
+    // live code and re-emitted from that, instead of from opcodes written down for one build.
+    const uint32_t* s = (const uint32_t*)fn;
+    uint32_t iStore = s[0], iLoad = s[1], iCbz = s[2], iLast = s[3];
+    if ((iStore & 0xFFFFFC1Fu) != 0xBD025400u || (iLoad & 0xFFFFFC1Fu) != 0xF9400000u ||
+        (iCbz & 0xFF00001Fu) != 0xB4000000u || iLast != 0xF9400008u) return false;
+    uint32_t ubo = (iStore >> 5) & 31u;            // the register holding the globalUniforms block
+    int64_t  cbz = (int64_t)((iCbz >> 5) & 0x7FFFFu); if (cbz & 0x40000) cbz -= 0x80000;
+    uintptr_t cont1 = (uintptr_t)fn + 16;          // fall-through, X0 != 0
+    uintptr_t cont2 = (uintptr_t)fn + 8 + (uintptr_t)(cbz * 4);   // the CBZ's own target
     uintptr_t th    = (uintptr_t)thunk;
     uint32_t code[64]; int k = 0;
-    // (A) relocated store: v206 STR S0,[X28,#0x254] -> real elapsed written to globalUniforms.time (+596) (was v205 [X21])
-    code[k++] = 0xBD025780;
+    // (A) relocated store: the real elapsed time lands in globalUniforms.time (+596)
+    code[k++] = iStore;
     // (B) save volatiles x0..x17,x29,x30
     code[k++] = 0xA9B67BFD; code[k++] = 0x910003FD;
     code[k++] = 0xA90107E0; code[k++] = 0xA9020FE2; code[k++] = 0xA90317E4;
     code[k++] = 0xA9041FE6; code[k++] = 0xA90527E8; code[k++] = 0xA9062FEA;
     code[k++] = 0xA90737EC; code[k++] = 0xA9083FEE; code[k++] = 0xA90947F0;
-    // (C) arg0 = X28 (the UBO on v206), call thunk (overrides +596 AFTER the real store)
-    code[k++] = 0xAA1C03E0;
+    // (C) arg0 = the UBO register, call thunk (overrides +596 AFTER the real store)
+    code[k++] = 0xAA0003E0u | (ubo << 16);         // MOV X0,Xb
     int ldrThunkAt = k;
     code[k++] = 0x58000010u;  // LDR X16,[PC,#imm]  (patched)
     code[k++] = 0xD63F0200;   // BLR X16
@@ -665,10 +654,10 @@ static bool install_gtime_store_hook(uint8_t* fn, void* thunk) {
     code[k++] = 0xA9441FE6; code[k++] = 0xA94527E8; code[k++] = 0xA9462FEA;
     code[k++] = 0xA94737EC; code[k++] = 0xA9483FEE; code[k++] = 0xA94947F0;
     code[k++] = 0xA8CA7BFD;
-    // (E) relocated de9870 + CBZ(fixed) + de9878 + far continues
-    code[k++] = 0xF94002E0;
+    // (E) relocated LDR X0,[Xc] + CBZ (re-targeted to L_zero below) + LDR X8,[X0] + far continues
+    code[k++] = iLoad;
     code[k++] = 0xB40000C0;   // CBZ X0, #24 -> L_zero (X0==0 path)
-    code[k++] = 0xF9400008;   // LDR X8,[X0]          (de9878)
+    code[k++] = iLast;        // LDR X8,[X0]
     code[k++] = 0x58000049;   // LDR X9,[PC,#8]  -> cont1
     code[k++] = 0xD61F0120;   // BR X9
     code[k++] = (uint32_t)(cont1 & 0xFFFFFFFFu);
@@ -747,13 +736,16 @@ static void* tp_hold_thread(void*) {
 // GAME teleport (no fall in-bounds; sets facing YAW) — the proven ROTATE path. Replicated from
 // nativeTeleportToCoordinates: resolve g_ShellApp, alloc a 128B msg, post to its TypedMessageQueue kind=98.
 static bool post_teleport(uint8_t* base, float x, float y, float z, float yaw) {
-    if (!base) return false;
-    uintptr_t app = *(volatile uintptr_t*)(base + OFF_G_SHELLAPP);
+    // Preferred on every build: HomeLocomotionSystem::teleport(x,y,z,yaw), queued here and executed
+    // by the AIO TU on the shell's own thread (see aio_teleport_yaw in features/aio.cpp).
+    if (aio_teleport_yaw(x, y, z, yaw)) return true;
+    if (!base || !g_bld || !g_bld->g_shellapp || !g_bld->op_new || !g_bld->tmq_post) return false;   // message path: 206 only
+    uintptr_t app = *(volatile uintptr_t*)(base + g_bld->g_shellapp);
     if (!okptr(app)) return false;
     void* queue = *(void**)(app + 16);
     if (!okptr((uint64_t)queue)) return false;
-    void* (*op_new)(size_t)        = (void*(*)(size_t))(base + OFF_OP_NEW);
-    void  (*tmq)(void*,int*,void*) = (void(*)(void*,int*,void*))(base + OFF_TMQ_POST);
+    void* (*op_new)(size_t)        = (void*(*)(size_t))(base + g_bld->op_new);
+    void  (*tmq)(void*,int*,void*) = (void(*)(void*,int*,void*))(base + g_bld->tmq_post);
     uint8_t* msg = (uint8_t*)op_new(120);
     if (!msg) return false;
     memset(msg, 0, 120);
@@ -1149,6 +1141,31 @@ static int mcp_dispatch(char* cmd, char* out, int cap) {
     // NO-GRAVITY toggle (editor "Player" gizmo / MCP): the AIO moonjump owns the loco hook, so the real
     // anti-gravity lives at its post-gravity ccmove site (zeroes the vertical velocity every frame → the
     // player never falls after a teleport). Drive that flag. `nogravity` / `nogravity 1` = on, `nogravity 0`.
+    // LIVE SETTINGS for the control-panel app: `get` -> one JSON line of the current values;
+    // `set <name> <value>` -> apply now + persist (names: jumpvel unlimjump airjumps moonjump moonrise
+    // nogravity slopelimit farclip). Implemented in the AIO TU (aio_set / aio_get_json).
+    // RUNTIME PROPERTIES over the adb bridge (debugging aid). The Meta runtime reads these
+    // debug.oculus.* properties (render target size, refresh rate, foveation, CPU/GPU level…)
+    // and they apply to every app. An app cannot set them itself; the shell process can.
+    //   sysprop <debug.oculus.name> <value|->      ("-" clears it)        sysget <debug.oculus.name>
+    if (!strncmp(cmd,"sysprop ",8) || !strncmp(cmd,"sysget ",7)) {
+        bool set = cmd[3]=='p'; char nm[96]={0}, val[92]={0};
+        int got = sscanf(cmd + (set?8:7), "%95s %91s", nm, val);
+        if (got < 1 || strncmp(nm,"debug.oculus.",13)) return snprintf(out,cap,"ERR only debug.oculus.* properties\n");
+        if (set) {
+            if (got < 2) return snprintf(out,cap,"usage: sysprop <debug.oculus.name> <value|->\n");
+            int rc = __system_property_set(nm, strcmp(val,"-") ? val : "");
+            if (rc != 0) return snprintf(out,cap,"ERR property service refused %s (rc=%d)\n", nm, rc);
+        }
+        char cur[PROP_VALUE_MAX]={0}; __system_property_get(nm, cur);
+        return snprintf(out,cap,"OK %s=%s\n", nm, cur);
+    }
+    if (!strcmp(cmd,"get")) return aio_get_json(out, cap);
+    if (!strncmp(cmd,"set ",4)) {
+        char nm[32]={0}; float v=0.f;
+        if (sscanf(cmd+4,"%31s %f",nm,&v)!=2) return snprintf(out,cap,"usage: set <name> <value>\n");
+        return snprintf(out,cap, aio_set(nm,v) ? "OK %s=%g\n" : "ERR unknown setting / bad value / patcher not ready: %s (%g)\n", nm, (double)v);
+    }
     if (!strncmp(cmd,"nogravity",9)) {
         const char* a=cmd+9; while(*a==' ')++a;
         bool on = (*a==0) || *a=='1' || *a=='t' || *a=='y' || !strncmp(a,"on",2);
@@ -1227,7 +1244,8 @@ static int mcp_dispatch(char* cmd, char* out, int cap) {
         return snprintf(out,cap,"OK forcevis=%d flipped=%d (culling %s)\n", g_forcevis, g_forcevis_n, g_forcevis?"DISABLED/all-visible":"normal");
     }
     if (!strncmp(cmd,"loglevel ",9)) { int n=(int)strtol(cmd+9,nullptr,0); if(n<0)n=0; if(n>9)n=9;
-        wr8(g_base+OFF_LOGLEVEL_N3,(uint8_t)n); wr8(g_base+OFF_LOGLEVEL_FLAG,0); return snprintf(out,cap,"OK n3=%d (SUSPECT)\n",n); }
+        if (!g_bld || !g_bld->loglevel) return snprintf(out,cap,"ERR loglevel global not known on this libshell build\n");
+        wr8(g_base+g_bld->loglevel,(uint8_t)n); wr8(g_base+g_bld->loglevel+1,0); return snprintf(out,cap,"OK n3=%d (SUSPECT)\n",n); }
     if (!strncmp(cmd,"stat",4)) {   // one view of EVERY feature/hook armed-or-failed (aio moonjump/far-clip + dumper hooks)
         return aio_status_json(out, cap);
     }
@@ -1283,6 +1301,13 @@ static int mcp_dispatch(char* cmd, char* out, int cap) {
 // warp) — they'd connect into the backlog and never get accept()ed until the editor closed = "teleport doesn't
 // work while tracking". Now each connection gets its own thread + its own response buffer, so clients coexist.
 // (mcp_dispatch's warp/pos/nogravity are last-writer-wins on device memory — concurrent callers are benign.)
+// The same command set without the socket: the Vector module's Java side (running inside this
+// process) calls this directly, so the control-panel app never needs a network permission.
+extern "C" int rt_bridge_dispatch(const char* line, char* out, int cap) {
+    char cmd[1024]; snprintf(cmd, sizeof cmd, "%s", line ? line : "");
+    return mcp_dispatch(cmd, out, cap);
+}
+
 static void* mcp_client_thread(void* arg) {
     int c = (int)(intptr_t)arg;
     char* resp = (char*)malloc(65536);                       // per-connection (was a shared static -> not reentrant)
@@ -1323,8 +1348,18 @@ static void apply_patch() {
         if (i == 400) LOGI("waiting for VrShell render code (env not rendering yet)…");
     }
     if (!fn) { LOGW("anchor not found in 20min — leaving stock"); return; }
-    g_base = fn - OFF_EFA9D0;
-    LOGI("libshell base @ %p (anchor fn__EFA9D0 @ %p)", (void*)g_base, (void*)fn);
+    g_bld = lsb::identify(fn, &g_base);
+    bool wantMcp0 = prop_on("rt_mcp", true);
+    if (!g_bld) {
+        // Unknown libshell build: no base-relative address can be trusted, so no dumper hook is
+        // installed. The control server still comes up — `stat`, `playerpos`, `nogravity`, `warp`
+        // and raw `read`/`write` (absolute addresses) do not depend on the table.
+        LOGW("libshell build NOT in the table (anchor @ %p) — dumper hooks skipped, control server only", (void*)fn);
+        aio_feat_report("dumper", false, "unknown libshell build (add a row to common/builds.h)");
+        if (wantMcp0) { pthread_t mt; pthread_create(&mt, nullptr, control_server, nullptr); pthread_detach(mt); }
+        return;
+    }
+    LOGI("libshell build %s, base @ %p (anchor @ %p)", g_bld->name, (void*)g_base, (void*)fn);
 
     // (1) Optionally raise libshell's global log level. DEFAULT OFF (level 0 = don't poke).
     //     ⚠ The n3 byte-poke is SUSPECT: setting it correlated with libshell tearing down its
@@ -1335,10 +1370,10 @@ static void apply_patch() {
     //     unproven/buggy; prefer the cull/skel trampolines (device-stable) for the real
     //     diagnostic. Kept opt-in for experiments only.
     int lvl = prop_int("rt_loglevel", 0);
-    if (lvl > 0) {
+    if (lvl > 0 && g_bld->loglevel) {
         if (lvl > 9) lvl = 9;                       // never 0xFF (floods hot paths -> watchdog)
-        wr8(g_base + OFF_LOGLEVEL_N3,   (uint8_t)lvl);
-        wr8(g_base + OFF_LOGLEVEL_FLAG, 0x00);       // use the global default level for all channels
+        wr8(g_base + g_bld->loglevel,     (uint8_t)lvl);
+        wr8(g_base + g_bld->loglevel + 1, 0x00);     // use the global default level for all channels
         LOGI("LOGLEVEL: n3=%d flag=0 (opt-in; >9 capped). Watch tags Shell/ShellHsr for "
              "SkinnedMeshSystem/SkeletonSystem/OcclusionSystem + 'Inconsistent data'/'not skinned'.", lvl);
     }
@@ -1353,76 +1388,51 @@ static void apply_patch() {
     // code (e.g. the shell's profile-hover menu vanished). So before hooking we verify the
     // target's first 8 bytes EXACTLY match the IDB prologue; on mismatch we SKIP + log (never
     // corrupt), which also tells us the offset is stale for this build.
-    static const uint8_t PRO_CULLJOB[8]   = {0xff,0xc3,0x01,0xd1,0xfd,0x7b,0x01,0xa9};  // v206 SUB SP,#0x70; STP X29,X30,[SP,#0x10]
-    static const uint8_t PRO_SKEL[8]      = {0xef,0x3b,0xb6,0x6d,0xed,0x33,0x01,0x6d};
-    static const uint8_t PRO_SLIDELOCO[8] = {0xff,0xc3,0x03,0xd1,0xeb,0x2b,0x07,0x6d};  // v206 SUB SP,#0xF0; STP d11,d10,[SP,#0x70]
-    static const uint8_t PRO_HZANIM[8]    = {0xff,0xc3,0x01,0xd1,0xfd,0x7b,0x04,0xa9};  // AnimationPlayback__210FA48 (SUB SP; STP)
-    static const uint8_t PRO_PREPIN[8]    = {0xfd,0x7b,0xba,0xa9,0xfb,0x0b,0x00,0xf9};  // PrePinDefaultApps (STP X29,X30,[SP,#-0x60]!; STR X27)
-    auto verify_pro = [](uint8_t* fn, const uint8_t* exp, const char* nm) -> bool {
-        uint8_t got[8]; if (safe_read((uint64_t)fn, got, 8) < 0) { LOGW("%s @ %p: unreadable — SKIP", nm, fn); return false; }
-        if (memcmp(got, exp, 8) != 0) { LOGW("%s @ %p: prologue MISMATCH (build != IDB) exp %02x%02x%02x%02x got %02x%02x%02x%02x — SKIP (offset stale, would corrupt)",
-                nm, fn, exp[0],exp[1],exp[2],exp[3], got[0],got[1],got[2],got[3]); return false; }
-        LOGI("%s @ %p: prologue OK (build matches IDB)", nm, fn); return true; };
+    // Each site's address and expected first 8 bytes come from the build's row in builds.h.
+    // off == 0 means the site has not been re-derived for this libshell build: the hook is
+    // skipped and reported as such. A byte mismatch means the row is wrong: also skipped.
+    const char* bn = g_bld->name;
+    auto arm = [bn](const lsb::Site& s, const char* nm, const char* feat, const char* okDetail,
+                    bool (*install)(uint8_t*, void*), void* thunk) -> bool {
+        char d[96];
+        if (!s.off) { snprintf(d, sizeof d, "not ported to libshell %s", bn);
+                      LOGW("%s: %s — SKIP", nm, d); aio_feat_report(feat, false, d); return false; }
+        uint8_t* fn = lsb::site(g_base, s);
+        if (!fn) { snprintf(d, sizeof d, "prologue mismatch @ +0x%zx (%s)", (size_t)s.off, bn);
+                   LOGW("%s: %s — SKIP (would corrupt)", nm, d); aio_feat_report(feat, false, d); return false; }
+        bool ok = install(fn, thunk);
+        if (ok) LOGI("%s hook @ %p armed", nm, (void*)fn); else LOGW("%s hook: install failed", nm);
+        aio_feat_report(feat, ok, ok ? okDetail : "install failed");
+        return ok; };
 
     // The cull hook STASHES the live world for the MCP server, so arm it if EITHER cull
     // logging OR the MCP is wanted. Likewise the skel hook for `skeletons`.
-    bool okc=false, oks=false, okl=false, okh=false, oka=false;
-    if (wantCull || wantMcp) {
-        okc = verify_pro(g_base+OFF_CULLJOB, PRO_CULLJOB, "CULL") && install_entry_hook(g_base + OFF_CULLJOB, (void*)hsr_rt_cull);
-        if (okc) LOGI("CULL hook @ %p armed", (void*)(g_base+OFF_CULLJOB)); else LOGW("cull hook: not armed");
-        aio_feat_report("rt-cull", okc, okc ? "cull walk + world stash" : "prologue mismatch / install failed");
-    }
-    if (wantSkel || wantMcp) {
-        oks = verify_pro(g_base+OFF_SKEL_VF7, PRO_SKEL, "SKEL") && install_entry_hook(g_base + OFF_SKEL_VF7, (void*)hsr_rt_skel);
-        if (oks) LOGI("SKEL hook @ %p armed", (void*)(g_base+OFF_SKEL_VF7)); else LOGW("skel hook: not armed");
-        aio_feat_report("rt-skel", oks, oks ? "skeleton/skinned-bounds" : "prologue mismatch / install failed");
-    }
-    if (wantMcp) {   // locomotion hook: stash the player controller for pos/rot/move commands
-        uint8_t* lf = g_base + OFF_SLIDELOCO;
-        if (*(volatile uint32_t*)lf == 0x58000050u) {
-            // The AIO moonjump worker (runs first) already hooked SlideLocomotionController_update's
-            // entry — the SAME function. It owns the loco path and exposes player pos via its cmd
-            // block, so this is expected + fine, not a failure.
-            aio_feat_report("rt-loco", true, "loco owned by moonjump (player pos via moonjump)");
-        } else {
-            okl = verify_pro(lf, PRO_SLIDELOCO, "LOCO") && install_entry_hook(lf, (void*)hsr_rt_loco);
-            if (okl) LOGI("LOCO hook @ %p armed", (void*)lf); else LOGW("loco hook: not armed");
-            aio_feat_report("rt-loco", okl, okl ? "player pos/rot/move" : "prologue mismatch / install failed");
-        }
-    }
-    if (wantMcp) {   // APP->WALL pin: capture the AllocentricLaunchController `this` from PrePinDefaultApps (env load)
-        bool okp = verify_pro(g_base+OFF_PREPIN, PRO_PREPIN, "PREPIN") && install_entry_hook(g_base + OFF_PREPIN, (void*)hsr_rt_prepin);
-        if (okp) LOGI("PREPIN hook @ %p armed (app->wall via `pinwall`)", (void*)(g_base+OFF_PREPIN)); else LOGW("prepin hook: not armed");
-        aio_feat_report("pin-wall", okp, okp ? "app->wall pin armed (pinwall <app> <rank>)" : "PrePinDefaultApps prologue mismatch");
-    }
-    if (wantMcp) {   // HSR skinning hook (RenderableProxy__ABC928): capture the DEVICE's runtime joint matrices + curve
-        okh = verify_pro(g_base+OFF_HZANIM_210FA48, PRO_HZANIM, "HZANIM") && install_entry_hook(g_base + OFF_HZANIM_210FA48, (void*)hsr_rt_hzanim);
-        if (okh) LOGI("HZANIM hook @ %p armed", (void*)(g_base+OFF_HZANIM_210FA48)); else LOGW("hzanim hook: not armed");
-        aio_feat_report("rt-hzanim", okh, okh ? "AnimationPlayback pose (hzanim)" : "prologue mismatch / install failed");
-    }
-    if (wantMcp) {   // GLOBAL WORLD-TIME hook: HzAnimPlayback::update — override *(this+20) speed = freeze/slow/scrub
-        static const uintptr_t OFF_HZPLAYBACK_VF2 = 0x1CF0450;   // HzAnimPlayback::update vf2 — live v206 APK
-        static const uint8_t PRO_HZPLAYBACK[8] = {0xeb,0x2b,0xb8,0x6d,0xe9,0x23,0x01,0x6d};   // STP q11,q10,[sp,#-256]!; STP q9,q8,[sp,#16]
-        oka = verify_pro(g_base+OFF_HZPLAYBACK_VF2, PRO_HZPLAYBACK, "WORLDTIME") && install_entry_hook(g_base + OFF_HZPLAYBACK_VF2, (void*)hsr_rt_anim);
-        if (oka) LOGI("WORLDTIME hook @ %p armed (global freeze/speed via `world`)", (void*)(g_base+OFF_HZPLAYBACK_VF2)); else LOGW("worldtime hook: not armed");
-        aio_feat_report("world-time", oka, oka ? "global freeze/speed (world cmd)" : "prologue mismatch / install failed");
-    }
-    if (wantMcp) {   // getTime() SHADER CLOCK: GlobalDescriptorManager::bind — override globalUniforms.time (+596)
-        static const uintptr_t OFF_GUNI = 0x1830904;   // GlobalDescriptorManager::bind entry — live v206 APK
-        static const uint8_t PRO_GUNI[8] = {0xef,0x3b,0xb6,0x6d,0xed,0x33,0x01,0x6d};   // STP q15,q14,[sp,#-160]!; STP q13,q12,[sp,#16]
-        bool okg = verify_pro(g_base+OFF_GUNI, PRO_GUNI, "GTIME") && install_entry_hook(g_base + OFF_GUNI, (void*)hsr_rt_guni);
-        if (okg) LOGI("GTIME hook @ %p armed (bind entry; diag capture of this/a2/k)", (void*)(g_base+OFF_GUNI)); else LOGW("gtime hook: not armed");
-        aio_feat_report("gtime", okg, okg ? "bind-entry diag (this/a2/k)" : "prologue mismatch / install failed");
-    }
-    if (wantMcp) {   // getTime STORE-SITE hook = the REAL clock override. globalUniforms.time (+596) is written
-                     // every frame at bind+0xDE986C `STR S0,[X21,#0x254]` (the SOLE +596 writer). We hook it
-                     // post-store so `world 0`/`world settime`/`world <0>` freeze/scrub flipbooks/train/uvscroll/VAT.
-        static const uintptr_t OFF_GTIME_STORE = 0x1830A50;   // globalUniforms.time store site — live v206 APK
-        static const uint8_t PRO_GTIME_STORE[8] = {0x80,0x57,0x02,0xbd,0xe0,0x02,0x40,0xf9};
-        bool okgs = verify_pro(g_base+OFF_GTIME_STORE, PRO_GTIME_STORE, "GTIMESTORE") && install_gtime_store_hook(g_base + OFF_GTIME_STORE, (void*)hsr_gtime_store2);
-        if (okgs) LOGI("GTIMESTORE hook @ %p armed (globalUniforms.time +596 OVERRIDE = flipbook/train/uvscroll freeze/scrub)", (void*)(g_base+OFF_GTIME_STORE));
-        else LOGW("gtime-store hook: not armed");
-        aio_feat_report("gtime-store", okgs, okgs ? "getTime clock OVERRIDE (buf+596)" : "prologue mismatch / install failed");
+    if (wantCull || wantMcp) arm(g_bld->culljob, "CULL", "rt-cull", "cull walk + world stash", install_entry_hook, (void*)hsr_rt_cull);
+    if (wantSkel || wantMcp) arm(g_bld->skel,    "SKEL", "rt-skel", "skeleton/skinned-bounds", install_entry_hook, (void*)hsr_rt_skel);
+    if (wantMcp) {
+        // locomotion: the AIO worker (runs first) hooks SlideLocomotionController::update itself and
+        // exposes the player position through its command block, so the dumper only installs its own
+        // capture when that function is still untouched.
+        uint8_t* lf = lsb::site(g_base, g_bld->slideloco);
+        if (lf) arm(g_bld->slideloco, "LOCO", "rt-loco", "player pos/rot/move", install_entry_hook, (void*)hsr_rt_loco);
+        else    aio_feat_report("rt-loco", true, "loco owned by the AIO hook (player pos via its cmd block)");
+        // APP->WALL pin: capture the AllocentricLaunchController `this` from PrePinDefaultApps (env load)
+        bool okp = g_bld->pinwall.off && arm(g_bld->prepin, "PREPIN", "pin-wall", "app->wall pin armed (pinwall <app> <rank>)", install_entry_hook, (void*)hsr_rt_prepin);
+        if (!g_bld->pinwall.off) { char d[96]; snprintf(d, sizeof d, "HandlePinAppAtWall does not exist in libshell %s (removed by Meta)", bn); aio_feat_report("pin-wall", false, d); }
+        (void)okp;
+        // HSR skinning: capture the DEVICE's runtime joint matrices + curve
+        arm(g_bld->hzanim,     "HZANIM",    "rt-hzanim",  "AnimationPlayback pose (hzanim)", install_entry_hook, (void*)hsr_rt_hzanim);
+        // GLOBAL WORLD-TIME: HzAnimPlayback::update — override *(this+20) speed = freeze/slow/scrub
+        arm(g_bld->hzplayback, "WORLDTIME", "world-time", g_bld->hz_layers_off ? "global freeze/speed + setphase (world cmd)"
+                                                                               : "global freeze/speed (world cmd; setphase n/a on this build)",
+            install_entry_hook, (void*)hsr_rt_anim);
+        // getTime() SHADER CLOCK: GlobalDescriptorManager::bind entry (diag capture of this/a2/k)
+        arm(g_bld->guni,       "GTIME",     "gtime",      "bind-entry diag (this/a2/k)", install_entry_hook, (void*)hsr_rt_guni);
+        // getTime STORE-SITE = the REAL clock override: globalUniforms.time (+596) is written every frame by
+        // `STR S0,[Xn,#0x254]` inside bind. Hooked post-store so `world 0`/`world settime` freeze/scrub
+        // flipbooks/train/uvscroll/VAT. The trampoline re-emits the original instructions for the 206
+        // register allocation, so the row for any other build must stay 0 until it is re-derived.
+        arm(g_bld->gtime_store, "GTIMESTORE", "gtime-store", "getTime clock OVERRIDE (buf+596)", install_gtime_store_hook, (void*)hsr_gtime_store2);
     }
     g_logmask = (wantCull ? 1 : 0) | (wantSkel ? 2 : 0);   // MCP can flip these live via "log" cmd
 
